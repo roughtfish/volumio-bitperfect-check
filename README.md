@@ -42,7 +42,7 @@ It also keeps LG TVs from dropping into their screen-saver and can switch the TV
 
 - A Volumio device with **Python 3.7 or newer** (included with Volumio 3)
 - **SSH enabled on Volumio**, for the one-time install: open `http://<your-volumio>.local/dev` and click **Enable** next to SSH
-- **Optional:** a [Discogs personal access token](https://www.discogs.com/settings/developers) and a [Last.fm API key](https://www.last.fm/api/account/create)
+- **Optional:** a [Discogs personal access token](https://www.discogs.com/settings/developers) and a [Last.fm API key](https://www.last.fm/api/account/create). Since 1 December 2026, Last.fm only accepts API keys whose owner has a Last.fm Pro subscription
 
 ### Install
 
@@ -76,6 +76,7 @@ Open `http://<volumio-address>:8080/settings` in any browser to change the setti
 | Discogs token            | Personal access token (needed for private collections and prices)     |
 | Currency                 | Currency for Discogs prices, such as GBP, USD or EUR                   |
 | Show a QR code to buy records I don't own | A "scan to buy" code under the cover for records you don't own (off by default) |
+| Use Last.fm              | Turn every Last.fm feature on or off, keeping your details saved       |
 | Last.fm username         | Your Last.fm username, for play counts and history                     |
 | Last.fm API key          | The API key (not the shared secret)                                    |
 | Last.fm shared secret    | Needed for scrobbling; on the same Last.fm page as the API key         |

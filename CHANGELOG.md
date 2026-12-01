@@ -10,6 +10,16 @@ Version numbers follow the pattern **major.minor.fix**:
 
 To update, run the installer again. Your settings are kept.
 
+## 1.12.0 (1 December 2026)
+
+### Added
+
+- **Use Last.fm** on/off switch at the top of the Last.fm section of the settings page. Unticked, it stops play counts, "On this day", scrobble confirmations and scrobbling, but keeps your username, keys and connection saved, so ticking it again brings everything back.
+
+### Note
+
+From 1 December 2026, Last.fm only accepts API keys whose owner has a Last.fm Pro subscription. Without Pro, every Last.fm feature of this page fails with "HTTP Error 403: Forbidden" (Last.fm's own reason is "Pro Required"). Either subscribe to Pro, or untick **Use Last.fm**. Scrobbling done by apps such as Tidal uses their own keys and isn't affected.
+
 ## 1.11.1 (18 November 2026)
 
 ### Fixed

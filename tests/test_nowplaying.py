@@ -370,6 +370,19 @@ class Settings(unittest.TestCase):
         for link in ("/api/tv", "/api/discogs", "/api/logos", "/api/scrobble", "/api/live", "/api/status"):
             self.assertIn('href="%s"' % link, page)
 
+    def test_last_fm_switch_is_saved_and_shown(self):
+        self.assertFalse(self.save("lastfm_user=roughtfish")["lastfm_enabled"])   # box left unticked
+        self.assertTrue(self.save("lastfm_enabled=on")["lastfm_enabled"])
+        self.assertIn('name="lastfm_enabled"', n.settings_page())
+
+    def test_last_fm_switched_off_stops_everything(self):
+        with mock.patch.object(n, "LASTFM_ON", False), mock.patch.object(n, "LASTFM_USER", "someone"), \
+                mock.patch.object(n, "LASTFM_KEY", "KEY"), mock.patch.object(n, "LASTFM_SESSION", "SK"):
+            scrobbler, watch = n.Scrobbler(), n.ScrobbleWatch()
+        self.assertFalse(scrobbler.enabled)
+        self.assertEqual(scrobbler.status, "Off")
+        self.assertFalse(watch.enabled)
+
     def test_band_logo_and_auto_launch_settings_are_saved(self):
         cfg = self.save("tv_auto_launch=on&tv_auto_launch_gap=30&logo_skip_artists=Coldplay%2C+Pink+Floyd")
         self.assertFalse(cfg["band_logos"])                 # box left unticked

@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.11.1"
+VERSION = "1.12.0"
 
 # A short fingerprint of this file's own bytes, computed once at startup. Unlike
 # VERSION (which only changes when someone remembers to bump it), this changes on
@@ -134,6 +134,9 @@ def save_lastfm_session(data):
 LASTFM_SESSION_DATA = load_lastfm_session()
 LASTFM_SESSION = LASTFM_SESSION_DATA.get("session_key", "")
 LASTFM_SCROBBLE = CONFIG.get("lastfm_scrobble", True)
+# Master switch: off stops every Last.fm feature and request, but keeps the
+# username, key, secret and connection saved for when it's switched back on.
+LASTFM_ON = bool(CONFIG.get("lastfm_enabled", True))
 if LASTFM_KEY.startswith("PASTE"):
     LASTFM_KEY = ""                  # placeholder not filled in yet
 if LASTFM_SECRET.startswith("PASTE"):
@@ -999,7 +1002,7 @@ class LastFM:
                 "history": hist[:1].upper() + hist[1:]}
 
 
-LASTFM = LastFM(LASTFM_USER, LASTFM_KEY)
+LASTFM = LastFM(LASTFM_USER, LASTFM_KEY) if LASTFM_ON else LastFM("", "")
 
 
 # ---------------- LG TV keep-alive ----------------
@@ -2054,7 +2057,7 @@ def health():
             problems.append("Discogs: no records loaded")
     if LASTFM.user and LASTFM.key and LASTFM.failed_at and now - LASTFM.failed_at < PROBLEM_WINDOW:
         problems.append("Last.fm: lookups failing")
-    if CONFIG.get("lastfm_scrobble", True) and LASTFM_KEY and LASTFM_SECRET and not LASTFM_SESSION:
+    if LASTFM_ON and CONFIG.get("lastfm_scrobble", True) and LASTFM_KEY and LASTFM_SECRET and not LASTFM_SESSION:
         problems.append("Scrobbling: not connected")
     elif SCROBBLER.enabled and SCROBBLER.error_at and now - SCROBBLER.error_at < PROBLEM_WINDOW:
         problems.append("Scrobbling: " + ("sending failed" if "Scrobble" in SCROBBLER.error else "Last.fm error"))
@@ -3746,11 +3749,12 @@ class Scrobbler:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.enabled = bool(LASTFM_SCROBBLE and LASTFM_SESSION)
+        self.enabled = bool(LASTFM_ON and LASTFM_SCROBBLE and LASTFM_SESSION)
         self.creds = {"api_key": LASTFM_SESSION_DATA.get("api_key"),
                       "secret": LASTFM_SESSION_DATA.get("secret")}
         self.error_at = 0
-        self.status = "Not connected" if not LASTFM_SESSION else ("On" if self.enabled else "Off")
+        self.status = ("Off" if not LASTFM_ON else "Not connected" if not LASTFM_SESSION
+                       else ("On" if self.enabled else "Off"))
         self.error = ""
         self.last_scrobble = ""
         self.last_service = ""
@@ -3882,8 +3886,8 @@ class ScrobbleWatch:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.user = LASTFM_USER or LASTFM_SESSION_DATA.get("user", "")
-        self.key = LASTFM_KEY or LASTFM_SESSION_DATA.get("api_key", "")
+        self.user = (LASTFM_USER or LASTFM_SESSION_DATA.get("user", "")) if LASTFM_ON else ""
+        self.key = (LASTFM_KEY or LASTFM_SESSION_DATA.get("api_key", "")) if LASTFM_ON else ""
         self.current = None      # the play in progress
         self.pending = []        # finished plays still waiting for their scrobble
         self.seen = set()        # scrobbles already matched, so none counts twice
@@ -4294,6 +4298,7 @@ def save_settings(form):
             message, message_ok = "Couldn't look up the TV's MAC address: %s" % e, False
             print("TV MAC lookup failed: %s" % e, flush=True)
     cfg["lastfm_scrobble"] = bool(val("lastfm_scrobble"))
+    cfg["lastfm_enabled"] = bool(val("lastfm_enabled"))
     cfg["update_check"] = bool(val("update_check"))
     try:
         cfg["toast_seconds"] = max(0, min(60, int(val("toast_seconds"))))
@@ -4494,7 +4499,8 @@ document.getElementById('restorebtn').onclick = function () {
     status = [
         ("Discogs", ("%d records loaded" % d["releases_loaded"]) if d["user"] else "Not set up",
          d.get("error")),
-        ("Last.fm", "Connected" if LASTFM.user and LASTFM.key else "Not set up", LASTFM.error),
+        ("Last.fm", "Off" if not LASTFM_ON else "Connected" if LASTFM.user and LASTFM.key else "Not set up",
+         LASTFM.error),
         ("LG TV", ("%s%s" % (t["status"], " (paired)" if t["paired"] else "")) if t["enabled"] else "Off",
          t.get("error")),
         ("Scrobbling",
@@ -4579,6 +4585,8 @@ document.getElementById('restorebtn').onclick = function () {
 <div class="help">Off by default. When on, records you don't own show a code under the cover that opens the cheapest Discogs listings on your phone.</div>
 
 <h2>Last.fm</h2>
+<label class="check"><input type="checkbox" name="lastfm_enabled"%s> Use Last.fm</label>
+<div class="help">Untick to stop play counts, "On this day" and scrobbling. Your username, keys and connection stay saved, so ticking it again brings everything back.</div>
 <label>Username<input type="text" name="lastfm_user" value="%s" autocomplete="off"></label>
 %s
 %s
@@ -4629,6 +4637,7 @@ Anyone on your home network can open this page. Saved tokens are never shown.</p
                      'Needed for private collections and prices. Create one at '
                      '<a href="https://www.discogs.com/settings/developers" target="_blank">Discogs developer settings</a>.'),
         options, checked("buy_qr", False),
+        checked("lastfm_enabled"),
         e(cfg.get("lastfm_user", "") if not str(cfg.get("lastfm_user", "")).startswith("your-") else ""),
         secret_field("lastfm_api_key", "API key",
                      'Use the API key, not the shared secret. Create one at '
