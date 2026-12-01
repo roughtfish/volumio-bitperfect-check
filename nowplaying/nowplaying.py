@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.12.1"
+VERSION = "1.13.0"
 
 # A short fingerprint of this file's own bytes, computed once at startup. Unlike
 # VERSION (which only changes when someone remembers to bump it), this changes on
@@ -2916,10 +2916,14 @@ PAGE = r"""<!DOCTYPE html>
   body.has-qr #buyqr { display: flex; }
   body.has-qr #wrap { padding-bottom: 13vh; }
   body.idle #buyqr { display: none; }
-  #upnext { position: fixed; left: 6vw; right: 6vw; bottom: 4vh; font-size: 1.4vw;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.75; }
-  #upnext .ulabel { color: var(--accent); font-weight: 600; margin-right: 1vw;
+  #upnext { position: fixed; left: 6vw; right: 6vw; bottom: 4.5vh; font-size: 1.4vw;
+    white-space: nowrap; opacity: 0.75; display: flex; align-items: baseline; }
+  #upnext .ulabel { color: var(--accent); font-weight: 600; margin-right: 1vw; flex: 0 0 auto;
     text-transform: uppercase; letter-spacing: 0.15vw; font-size: 1.1vw; transition: color 1.5s; }
+  /* The track list slides sideways when it doesn't fit (a transform, so the
+     TV's graphics chip moves it without redrawing - no effect on the spin). */
+  #upnext .uview { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+  #upnext .uinner { display: inline-block; white-space: nowrap; will-change: transform; }
   #upnext .sep { opacity: 0.4; margin: 0 1vw; }
   body.has-qr #upnext { left: 49vw; }
   #badge { display: inline-block; margin-top: 2.5vw; padding: 0.7vw 1.6vw; border-radius: 3vw;
@@ -2944,7 +2948,7 @@ PAGE = r"""<!DOCTYPE html>
   #lhist { display: block; margin-top: 0.7vw; font-size: 1.3vw; opacity: 0.6; }
   #vprice { display: block; margin-top: 0.7vw; font-size: 1.3vw; opacity: 0.6; }
   .ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45vw; }
-  #ver { position: fixed; bottom: 1.5vh; right: 1vw; font-size: 1.1vw; color: #fff;
+  #ver { position: fixed; bottom: 0.6vh; right: 1vw; font-size: 1.1vw; color: #fff;
     opacity: 0.45; letter-spacing: 0.03em; pointer-events: none; transition: opacity 2s ease; }
   #ver.flash { opacity: 0.9; transition: opacity 0.3s ease; }
   #artistrow { display: flex; align-items: center; gap: 0.7vw; max-width: 45vw; }
@@ -3009,6 +3013,8 @@ function startLive() {
   };
   es.onerror = function () { liveOn = false; };   // the browser reconnects by itself
 }
+var upNextWidth = -1;        // "Up next" space the slide was worked out for
+var upNextAnim = null;
 var lastLogo = null;         // band-logo URL as last drawn ('' means none)
 var lastUpNext = null;       // "Up next" as last drawn
 var lastLayout = null;       // the details as last fitted
@@ -3353,6 +3359,33 @@ function fitTitle() {
 window.addEventListener('resize', fitTitle);
 
 // Shrink the details column if it would run into the "Up next" strip
+// "Up next": when the list is wider than its space, slide it left until the
+// end shows, pause, and glide back - only re-worked out when the contents or
+// the space change (the QR code narrows it), so a normal update costs nothing.
+function upNextScroll() {
+  var view = document.querySelector('#upnext .uview');
+  var width = view ? view.clientWidth : 0;
+  if (width === upNextWidth) { return; }
+  upNextWidth = width;
+  if (upNextAnim) { upNextAnim.cancel(); upNextAnim = null; }
+  if (!view || !view.firstChild || !view.firstChild.animate) { return; }
+  var inner = view.firstChild;
+  var shift = inner.scrollWidth - width;
+  if (shift <= 2) { return; }                      // it fits: stay still
+  var speed = Math.max(20, window.innerWidth * 0.018);   // pixels a second
+  var move = shift / speed, hold = 4, rest = 3;
+  var total = hold + move + rest + move;
+  var to = 'translateX(-' + shift + 'px)';
+  upNextAnim = inner.animate([
+    { transform: 'translateX(0)', offset: 0 },
+    { transform: 'translateX(0)', offset: hold / total, easing: 'ease-in-out' },
+    { transform: to, offset: (hold + move) / total },
+    { transform: to, offset: (hold + move + rest) / total, easing: 'ease-in-out' },
+    { transform: 'translateX(0)', offset: 1 }
+  ], { duration: total * 1000, iterations: Infinity });
+}
+window.addEventListener('resize', function () { upNextWidth = -1; upNextScroll(); });
+
 function fitInfo() {
   var wrap = document.getElementById('wrap');
   var info = document.getElementById('info');
@@ -3558,16 +3591,22 @@ function update() {
           un.appendChild(document.createTextNode('Shuffle is on'));
         } else if (s.upnext.tracks && s.upnext.tracks.length) {
           un.appendChild(lab);
+          var view = document.createElement('span');
+          view.className = 'uview';
+          var inner = document.createElement('span');
+          inner.className = 'uinner';
           for (var i = 0; i < s.upnext.tracks.length; i++) {
             if (i > 0) {
               var sep = document.createElement('span');
               sep.className = 'sep';
               sep.textContent = '\u00b7';
-              un.appendChild(sep);
+              inner.appendChild(sep);
             }
             var t = s.upnext.tracks[i];
-            un.appendChild(document.createTextNode(t.title + (t.artist ? ' \u2014 ' + t.artist : '')));
+            inner.appendChild(document.createTextNode(t.title + (t.artist ? ' \u2014 ' + t.artist : '')));
           }
+          view.appendChild(inner);
+          un.appendChild(view);
         } else if (connectName) {
           // A Connect session with no shuffle flag and no queue to show -
           // still worth naming, so the strip doesn't just disappear.
@@ -3579,7 +3618,9 @@ function update() {
       // Make room for the strip only when it's showing
       if (un.childNodes.length) { document.body.classList.add('has-upnext'); }
       else { document.body.classList.remove('has-upnext'); }
+      upNextWidth = -1;                              // new contents: work out the slide again
       }
+      upNextScroll();
 
       // Idle screen: suggest a record when nothing has played for a while,
       // or (once a day) something scrobbled on this date in a past year

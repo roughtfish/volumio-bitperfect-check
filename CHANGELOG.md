@@ -10,6 +10,13 @@ Version numbers follow the pattern **major.minor.fix**:
 
 To update, run the installer again. Your settings are kept.
 
+## 1.13.0 (1 December 2026)
+
+### Changed
+
+- **"Up next" slides when it doesn't fit**, instead of being cut off with "…". It waits a few seconds, slides left until the end shows, pauses, and glides back. A list that fits stays still.
+- The version number sits a little lower, so it no longer runs into the "Up next" line.
+
 ## 1.12.1 (1 December 2026)
 
 ### Changed

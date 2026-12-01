@@ -1030,6 +1030,12 @@ class Page(unittest.TestCase):
         self.assertIn("checkVersion(s.build);", n.PAGE)
         self.assertIn('id="logo"', n.PAGE)
 
+    def test_up_next_slides_when_it_does_not_fit(self):
+        self.assertIn("function upNextScroll()", n.PAGE)
+        self.assertIn("if (shift <= 2) { return; }", n.PAGE)          # a list that fits stays still
+        self.assertIn("iterations: Infinity", n.PAGE)
+        self.assertNotIn("text-overflow: ellipsis; opacity: 0.75", n.PAGE)
+
     def test_page_can_show_the_logo_in_place_of_the_name(self):
         self.assertIn("#artistrow.logoonly #artist { display: none; }", n.PAGE)
         self.assertIn("artistRow.classList.toggle('logoonly', pendingOnly);", n.PAGE)
