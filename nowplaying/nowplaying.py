@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.12.0"
+VERSION = "1.12.1"
 
 # A short fingerprint of this file's own bytes, computed once at startup. Unlike
 # VERSION (which only changes when someone remembers to bump it), this changes on
@@ -847,6 +847,27 @@ def time_ago(uts):
     return "%d years ago" % n
 
 
+def lastfm_get(url):
+    """GET a Last.fm API URL. When Last.fm refuses (403 and so on), its reply
+    says why, such as "Pro Required"; that reason replaces the bare "Forbidden"
+    in the error, which keeps its HTTP code so callers can still check it."""
+    req = urllib.request.Request(url, headers={"User-Agent": "VolumioNowPlaying/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        reason = ""
+        try:
+            body = json.loads(e.read().decode("utf-8"))
+            if body.get("message"):
+                reason = "%s (Last.fm error %s)" % (body["message"], body.get("error"))
+        except Exception:
+            pass
+        if reason:
+            raise urllib.error.HTTPError(e.url, e.code, reason, e.headers, None) from None
+        raise
+
+
 class LastFM:
     def __init__(self, user, key):
         self.user = user
@@ -862,10 +883,7 @@ class LastFM:
     def _call(self, method, **params):
         params.update({"method": method, "api_key": self.key, "username": self.user,
                        "autocorrect": 1, "format": "json"})
-        url = "https://ws.audioscrobbler.com/2.0/?" + urllib.parse.urlencode(params)
-        req = urllib.request.Request(url, headers={"User-Agent": "VolumioNowPlaying/1.0"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return json.loads(r.read().decode("utf-8"))
+        return lastfm_get("https://ws.audioscrobbler.com/2.0/?" + urllib.parse.urlencode(params))
 
     def _count(self, value):
         try:
@@ -3978,10 +3996,7 @@ class ScrobbleWatch:
     def _recent(self):
         params = {"method": "user.getRecentTracks", "user": self.user, "api_key": self.key,
                   "limit": 20, "format": "json"}
-        url = "https://ws.audioscrobbler.com/2.0/?" + urllib.parse.urlencode(params)
-        req = urllib.request.Request(url, headers={"User-Agent": "VolumioNowPlaying/1.0"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read().decode("utf-8"))
+        data = lastfm_get("https://ws.audioscrobbler.com/2.0/?" + urllib.parse.urlencode(params))
         items = (data.get("recenttracks") or {}).get("track") or []
         if isinstance(items, dict):
             items = [items]

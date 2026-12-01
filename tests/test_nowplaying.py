@@ -1036,6 +1036,26 @@ class Page(unittest.TestCase):
         self.assertIn("artistRow.classList.remove('logoonly');", n.PAGE)      # the name comes back
 
 
+class LastFmErrors(unittest.TestCase):
+    def refuse(self, body):
+        def urlopen(req, timeout=10):
+            raise n.urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(body))
+        return mock.patch.object(n.urllib.request, "urlopen", urlopen)
+
+    def test_last_fm_reason_replaces_forbidden(self):
+        body = b'{"message":"Pro Required - The owner of this API key must have an active Pro subscription","error":33}'
+        with self.refuse(body), self.assertRaises(n.urllib.error.HTTPError) as ctx:
+            n.lastfm_get("https://ws.audioscrobbler.com/2.0/?method=x")
+        self.assertEqual(ctx.exception.code, 403)
+        self.assertIn("Pro Required", str(ctx.exception))
+        self.assertIn("Last.fm error 33", str(ctx.exception))
+
+    def test_a_reply_without_a_reason_keeps_the_plain_error(self):
+        with self.refuse(b"<html>nope</html>"), self.assertRaises(n.urllib.error.HTTPError) as ctx:
+            n.lastfm_get("https://ws.audioscrobbler.com/2.0/?method=x")
+        self.assertIn("Forbidden", str(ctx.exception))
+
+
 class VinylFormats(unittest.TestCase):
     def test_box_set_with_vinyl_inside_counts(self):
         self.assertTrue(n.is_vinyl({"format": "Box Set", "all_formats": "Box Set, Vinyl, LP, Album"}))

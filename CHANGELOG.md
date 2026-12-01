@@ -10,6 +10,12 @@ Version numbers follow the pattern **major.minor.fix**:
 
 To update, run the installer again. Your settings are kept.
 
+## 1.12.1 (1 December 2026)
+
+### Changed
+
+- When Last.fm refuses a request, the settings page and `/api/scrobble` now show Last.fm's own reason, such as "Pro Required", instead of just "HTTP Error 403: Forbidden".
+
 ## 1.12.0 (1 December 2026)
 
 ### Added
