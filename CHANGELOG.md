@@ -10,6 +10,19 @@ Version numbers follow the pattern **major.minor.fix**:
 
 To update, run the installer again. Your settings are kept.
 
+## 1.14.0 (11 December 2026)
+
+### Added
+
+- **Koito as the data source for play counts.** Last.fm only gives API keys to Pro accounts, so the page can now read your history from a self-hosted [Koito](https://koito.io) server instead. Under **Data source** on the settings page, choose **Koito** (the new default) or **Last.fm**, and enter your Koito address. Nothing needs signing in: the page only reads your public listening history, and makes the requests itself, so Koito needs no changes. Play counts for the track, album and artist, and the first and last time you played it, work as before. The same song can exist more than once in Koito, so every matching entry is counted. "On this day" uses Koito too.
+
+### Changed
+
+- **With Koito, the page no longer scrobbles.** Your own scrobbler sends the plays (including Tidal Connect), so the page's Last.fm scrobbling and **Connect to Last.fm** are switched off and nothing counts twice.
+- Scrobble confirmations and the missed-scrobble warning check Koito's newest listens, and say **Scrobbled by Koito**.
+- The status dot says **Koito: lookups failing** if Koito can't be reached.
+- **If you use Last.fm:** choose **Last.fm** under Data source after updating, because the default is now Koito.
+
 ## 1.13.0 (1 December 2026)
 
 ### Changed

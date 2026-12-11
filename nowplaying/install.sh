@@ -80,5 +80,5 @@ say "Done! Installed version ${VERSION:-unknown}"
 echo "  Now-playing page:  http://$IP:$PORT"
 echo "  Settings:          http://$IP:$PORT/settings"
 echo
-echo "Open the settings page to add your Discogs and Last.fm details."
+echo "Open the settings page to add your Discogs and Koito (or Last.fm) details."
 echo "Run this installer again at any time to update. Your settings are kept."

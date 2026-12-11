@@ -4,7 +4,7 @@
 
 Two small tools for [Volumio](https://volumio.com) that show what's playing and confirm that the audio reaching your USB DAC is bit-perfect.
 
-- **[Now-playing TV page](#now-playing-tv-page)**: a full-screen page served by the Volumio device itself, for a TV or any browser. It shows album art, the source and DAC formats, a bit-perfect badge, your Discogs vinyl collection and your Last.fm play history, and it can scrobble what Volumio plays to Last.fm.
+- **[Now-playing TV page](#now-playing-tv-page)**: a full-screen page served by the Volumio device itself, for a TV or any browser. It shows album art, the source and DAC formats, a bit-perfect badge, your Discogs vinyl collection and your play history from Koito (a self-hosted scrobble server) or Last.fm, and, with Last.fm, it can scrobble what Volumio plays.
 - **[Windows terminal check](#windows-terminal-check)**: a double-click script for a Windows PC that shows the same information in a terminal window, with album art. It reads everything from the TV page, so there's nothing else to install.
 
 ![Now-playing page on the TV: a spinning vinyl record, bit-perfect badge, vinyl and Last.fm details](docs/now-playing.png)
@@ -28,7 +28,7 @@ A Python web server that runs on the Volumio device and serves a now-playing pag
 - **Discogs** (optional):
   - **Owned on vinyl**: when the track or album is in your collection, with the pressing, the date you added it, and its current value (VG+ price suggestion, lowest listing and number for sale)
   - **Not owned on vinyl**: the lowest current price for a vinyl copy, and how many other records you own by the artist, with an optional QR code under the cover that opens the cheapest listings on your phone (off by default)
-- **Last.fm** (optional): your play counts for the track, album and artist, whether you've loved the track, when you first scrobbled it, and when you last played it
+- **Play history** from **Koito** (the default) or **Last.fm** (optional): your play counts for the track, album and artist, when you first scrobbled it, and when you last played it. Last.fm also shows whether you've loved the track. See [Data source](#data-source-koito-or-lastfm)
 - **Up next**: the next tracks in Volumio's queue. With Tidal Connect the queue lives in the Tidal app, so the track list can't be shown, but Volumio does pass on the app's shuffle setting, so the strip says "Tidal Connect · Shuffle is on" when it is. The details column shrinks slightly on busy tracks so it never overlaps.
 - **Last.fm scrobbling** (optional): see [Last.fm scrobbling](#lastfm-scrobbling)
 - **Tab icon and title**: in a desktop browser, the tab shows the current album cover and the track and artist
@@ -42,7 +42,7 @@ It also keeps LG TVs from dropping into their screen-saver and can switch the TV
 
 - A Volumio device with **Python 3.7 or newer** (included with Volumio 3)
 - **SSH enabled on Volumio**, for the one-time install: open `http://<your-volumio>.local/dev` and click **Enable** next to SSH
-- **Optional:** a [Discogs personal access token](https://www.discogs.com/settings/developers) and a [Last.fm API key](https://www.last.fm/api/account/create). Since 1 December 2026, Last.fm only accepts API keys whose owner has a Last.fm Pro subscription
+- **Optional:** a [Discogs personal access token](https://www.discogs.com/settings/developers) and either your own [Koito](https://koito.io) server's address or a [Last.fm API key](https://www.last.fm/api/account/create). Since 1 December 2026, Last.fm only accepts API keys whose owner has a Last.fm Pro subscription
 
 ### Install
 
@@ -55,7 +55,7 @@ It also keeps LG TVs from dropping into their screen-saver and can switch the TV
    curl -fsSL https://raw.githubusercontent.com/roughtfish/volumio-bitperfect-check/main/nowplaying/install.sh | bash
    ```
    It downloads the page, creates `config.json`, and sets it up to start automatically. Enter your password (`volumio`) if it asks. Run it as the normal `volumio` user, not with `sudo`.
-3. When it finishes, it shows two addresses. Open the **settings** one, `http://<volumio-address>:8080/settings`, and add your Discogs and Last.fm details (see [Settings](#settings)).
+3. When it finishes, it shows two addresses. Open the **settings** one, `http://<volumio-address>:8080/settings`, and add your Discogs and Koito (or Last.fm) details (see [Settings](#settings)).
 4. Open `http://<volumio-address>:8080` on your TV. Many TV browsers can't resolve `.local` names, so use the device's IP address, which the installer shows and which you can also find in Volumio under **Settings → Network**.
 
 ### Updating
@@ -76,6 +76,8 @@ Open `http://<volumio-address>:8080/settings` in any browser to change the setti
 | Discogs token            | Personal access token (needed for private collections and prices)     |
 | Currency                 | Currency for Discogs prices, such as GBP, USD or EUR                   |
 | Show a QR code to buy records I don't own | A "scan to buy" code under the cover for records you don't own (off by default) |
+| Data source              | Where play counts come from: **Koito** (default) or **Last.fm**        |
+| Koito address            | Your Koito server, such as `https://music.example.com`                 |
 | Use Last.fm              | Turn every Last.fm feature on or off, keeping your details saved       |
 | Last.fm username         | Your Last.fm username, for play counts and history                     |
 | Last.fm API key          | The API key (not the shared secret)                                    |
@@ -125,7 +127,20 @@ On Windows, `backup.bat` does the "with keys" download for you: it saves a dated
 
 Never upload a backup made with keys to GitHub. The included `.gitignore` keeps `nowplaying-settings-*.json` files out of the repository.
 
+### Data source: Koito or Last.fm
+
+Last.fm's API now needs a Pro account, so the page can read your history from [Koito](https://koito.io), a self-hosted scrobble server, instead. Choose it under **Data source** on the settings page and enter your Koito address. The default is Koito.
+
+- **Nothing to sign in to.** The page only reads your listening history through Koito's public pages, so there is no key. It makes the requests itself, so Koito needs no changes.
+- **Play counts** for the track, album and artist, plus when you first and last played the track. The same song can exist more than once in Koito (for example one imported from Last.fm and one scrobbled live), so the page adds up every matching entry.
+- **"On this day"** on the idle screen works the same way, using Koito's history.
+- **The page doesn't scrobble with Koito.** Your own scrobbler (for example one on Volumio, or Pano Scrobbler on a phone) sends the plays, including Tidal Connect, so the page's Last.fm scrobbling stays off and nothing is counted twice.
+- **Scrobble confirmations** (**Scrobbled by Koito: ...**) and the amber warning when tracks stop arriving work by checking Koito's newest listens every 30 seconds while music plays.
+- **Choose Last.fm** to go back to the Last.fm behaviour described next. The **Use Last.fm** switch only matters then.
+
 ### Last.fm scrobbling
+
+This section applies only when the data source is Last.fm.
 
 The page can scrobble what Volumio plays to Last.fm. It runs in the background, so it works whether or not the page is open.
 
@@ -182,7 +197,7 @@ When nothing has played for **2 minutes**, paused or stopped, the page shows a r
 - Only vinyl is suggested, including box sets with vinyl in them. CDs and other formats in your collection are skipped.
 - A new record is picked every **10 minutes**, without repeating any of the last 30.
 
-With Last.fm set up, every other turn shows **"On this day"** instead: a track you scrobbled on today's date in a past year, looking back up to 20 years. If nothing turns up for today's date, you only get records.
+With Koito or Last.fm set up, every other turn shows **"On this day"** instead: a track you scrobbled on today's date in a past year, looking back up to 20 years. If nothing turns up for today's date, you only get records.
 
 The normal view comes back as soon as music starts. With neither Discogs nor Last.fm set up, you get the normal paused view instead.
 
@@ -211,6 +226,7 @@ A small dot in the top-left corner of the page. It's faint green when everything
 |-------------------------------------|--------------------------------------------------------------------|
 | Discogs: can't load your collection | Your username and token on the settings page                       |
 | Discogs: no records loaded          | That your collection isn't empty or private without a token        |
+| Koito: lookups failing              | The Koito address on the settings page, and that Koito is running |
 | Last.fm: lookups failing            | Your API key on the settings page                                  |
 | Scrobbling: not connected           | Click **Connect to Last.fm** on the settings page                  |
 | Scrobbling: sending failed          | The Scrobbling line on the settings page for the error             |
@@ -257,7 +273,7 @@ To set it up:
 - **No band logo:** most artists don't have one. Check the Band logos line in the status table, and `http://<volumio-address>:8080/api/logos`, which shows the last lookup. A logo appears a few seconds into the artist's first track, not straight away.
 - **TV doesn't switch to the page when music starts:** open `http://<volumio-address>:8080/api/tv` and read `last_launch`. "skipped" means music hadn't been stopped for long enough; "401 insufficient permissions" means the TV needs pairing again.
 - **No vinyl badges:** check the status table on the settings page, or open `http://<volumio-address>:8080/api/discogs` for more detail. Give it a minute after starting, because it downloads your collection first.
-- **No Last.fm badge:** check the status table on the settings page, and make sure you entered the API key rather than the shared secret.
+- **No play counts badge:** check the status table on the settings page. With Koito, open your Koito address in a browser on the same network and check it for typos. With Last.fm, make sure you entered the API key rather than the shared secret.
 - **Tracks not scrobbling:** check the Scrobbling line on the settings page for an error, and that it says "Scrobbling as" your username. Tidal Connect is skipped on purpose. If a Connect service isn't being skipped and you get double scrobbles, check `current_service` at `/api/scrobble`.
 - **"Being resampled":** in Volumio, check **Settings → Playback Options**. Set **Resampling** to off and **Volume control mode** to **None**, and disable any DSP or equaliser plugins. Tidal Connect bypasses these settings, so a problem may only show up when playing through Volumio itself. After changing the mixer type, restart Volumio if nothing plays, and turn your DAC or amp down first, because **None** sends a full-level signal.
 - **LG screen-saver still appears:** check the LG TV line on the settings page, or `http://<volumio-address>:8080/api/tv`. It shows whether the TV was found, paired and nudged. If the TV never asked for permission, check network control is enabled on the TV (step 1 of [LG TV keep-alive](#lg-tv-keep-alive)). For other TVs, running the page on a streaming stick with a kiosk browser (for example Fully Kiosk Browser with "Keep screen on") is more reliable.
@@ -348,7 +364,7 @@ The variant is taken from the last character of the version number, which is how
 - The format sent to the DAC comes from `/proc/asound/card*/pcm*p/sub0/hw_params` on the Volumio device.
 - The Windows script reads everything from the TV page's `/api/status`, so it needs no login.
 - The iFi firmware version comes from the DAC's USB details in `/sys/bus/usb/devices` (vendor ID `20b1`, the XMOS USB chip iFi uses).
-- Vinyl information comes from the Discogs API, and play history from the Last.fm API. Scrobbling uses Last.fm's signed API, with a session key from the one-time "Connect to Last.fm" approval, stored in `lastfm_session.json`. Both are cached so the page makes as few requests as possible.
+- Vinyl information comes from the Discogs API, and play history from your Koito server's public read-only API (or the Last.fm API). Scrobbling uses Last.fm's signed API, with a session key from the one-time "Connect to Last.fm" approval, stored in `lastfm_session.json`. Both are cached so the page makes as few requests as possible.
 - The LG keep-alive uses the TV's local network control interface (the same one phone remote apps use) to send pointer input, and to open the app when music starts. Waking a TV that's off uses a Wake-on-LAN packet.
 - Band logos come from Wikidata's "logo image" for the artist, then from Fanart.tv, which is looked up through the artist's MusicBrainz ID.
 

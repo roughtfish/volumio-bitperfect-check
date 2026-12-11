@@ -564,6 +564,8 @@ class Health(unittest.TestCase):
 
 class ScrobbleConfirmations(unittest.TestCase):
     def setUp(self):
+        self.source = mock.patch.object(n, "DATA_SOURCE", "lastfm")
+        self.source.start()
         if not hasattr(n, "SCROBBLER"):
             n.SCROBBLER = n.Scrobbler()
         self.patch = mock.patch.object(n.SCROBBLER, "enabled", True)
@@ -576,6 +578,7 @@ class ScrobbleConfirmations(unittest.TestCase):
 
     def tearDown(self):
         self.patch.stop()
+        self.source.stop()
 
     def play(self, title, seconds, start, service="tidalconnect", duration=300):
         for i in range(0, seconds + 1, 5):
@@ -1221,6 +1224,159 @@ class BandLogoLookup(unittest.TestCase):
 
     def test_debug_page_never_shows_the_key(self):
         self.assertNotIn("KEY", json.dumps(self.logos.debug()))
+
+
+KOITO_TIMES = {
+    "track_id=3": ["2026-12-06T11:46:06Z", "2025-01-02T10:00:00Z"] + ["2020-05-05T09:00:00Z"] * 11,
+    "track_id=630": ["2026-12-07T23:14:36Z", "2026-12-01T20:00:00Z"],
+}
+
+
+def fake_koito(request, timeout=0):
+    """Pretends to be Koito's read-only API."""
+    url = urllib.parse.urlparse(request.full_url)
+    q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+    item = lambda t, tid=3, title="In The Lowlands", name="Crowded House": {   # noqa: E731
+        "time": t, "track": {"id": tid, "title": title, "artists": [{"id": 3, "name": name}]}}
+    if url.path.endswith("/search"):
+        text = q["q"].lower()
+        if text == "in the lowlands":
+            return FakeResponse(json.dumps({"artists": [], "albums": [], "tracks": [
+                {"id": 3, "title": "In The Lowlands", "artists": [{"id": 3, "name": "Crowded House"}]},
+                {"id": 630, "title": "In The Lowlands", "artists": [{"id": 3, "name": "Crowded House"}]},
+                {"id": 99, "title": "In The Lowlands", "artists": [{"id": 7, "name": "Someone Else"}]},
+            ]}).encode())
+        if text == "crowded house":
+            return FakeResponse(json.dumps({"artists": [{"id": 3, "name": "Crowded House"}],
+                                            "albums": [], "tracks": None}).encode())
+        if text == "intriguer":
+            return FakeResponse(json.dumps({"artists": [], "tracks": None, "albums": [
+                {"id": 369, "title": "Intriguer", "artists": [{"id": 3, "name": "Crowded House"}]},
+                {"id": 5, "title": "Intriguer", "artists": [{"id": 8, "name": "Other Band"}]}]}).encode())
+        return FakeResponse(json.dumps({"artists": [], "albums": [], "tracks": None}).encode())
+    assert url.path.endswith("/listens"), url.path
+    if "from" in q:
+        day = time.strftime("%Y-%m-%d", time.localtime(int(q["from"])))
+        if day.startswith("2019-"):
+            items = [item("2019-12-31T17:37:07Z", 782, "The Mercury", "Turnpike Troubadours"),
+                     item("2019-12-31T17:34:03Z", 782, "The Mercury", "Turnpike Troubadours"),
+                     item("2019-12-31T17:30:00Z", 5, "Other", "Band")]
+            return FakeResponse(json.dumps({"items": items, "total_record_count": 14}).encode())
+        return FakeResponse(json.dumps({"items": [], "total_record_count": 0}).encode())
+    if "track_id" in q:
+        key = "track_id=%s" % q["track_id"]
+        times = KOITO_TIMES.get(key, [])
+        total = {"3": 13, "630": 2}.get(q["track_id"], 0)
+        page, limit = int(q.get("page", 1)), int(q["limit"])
+        if page == total and limit == 1 and total:
+            return FakeResponse(json.dumps({"items": [item("2005-03-03T08:00:00Z")], "total_record_count": total}).encode())
+        return FakeResponse(json.dumps({"items": [item(t) for t in times[:limit]],
+                                        "total_record_count": total}).encode())
+    if "artist_id" in q:
+        return FakeResponse(json.dumps({"items": [], "total_record_count": 1765}).encode())
+    if "album_id" in q:
+        return FakeResponse(json.dumps({"items": [], "total_record_count": 173 if q["album_id"] == "369" else 9}).encode())
+    return FakeResponse(json.dumps({"items": [item("2026-12-07T23:14:36Z")], "total_record_count": 78106}).encode())
+
+
+class KoitoSource(unittest.TestCase):
+    def setUp(self):
+        self.patch = mock.patch.object(n.urllib.request, "urlopen", fake_koito)
+        self.patch.start()
+        self.k = n.Koito("")
+        self.k.url = "https://music.example.com"
+        self.k.user = self.k.url
+
+    def tearDown(self):
+        self.patch.stop()
+
+    def test_counts_add_up_across_duplicate_tracks(self):
+        d = self.k._fetch("Crowded House", "Intriguer", "In The Lowlands")
+        self.assertEqual(d["track"], 15)            # 13 + 2, not the other artist's track
+        self.assertEqual(d["artist"], 1765)
+        self.assertEqual(d["album"], 173)           # only the album by this artist
+
+    def test_first_and_last_played(self):
+        d = self.k._fetch("Crowded House", "", "In The Lowlands")
+        self.assertEqual(n.time.strftime("%Y-%m-%d", n.time.gmtime(d["first"])), "2005-03-03")
+        # newest listen overall is 2026-12-07, which is more than 20 minutes ago
+        self.assertEqual(n.time.strftime("%Y-%m-%d", n.time.gmtime(d["last"])), "2026-12-07")
+
+    def test_current_play_is_skipped_for_last_played(self):
+        now = n.time.time()
+        recent = n.time.strftime("%Y-%m-%dT%H:%M:%SZ", n.time.gmtime(now - 60))
+        with mock.patch.dict(KOITO_TIMES, {"track_id=630": [recent, "2026-12-01T20:00:00Z"]}):
+            d = self.k._fetch("Crowded House", "", "In The Lowlands")
+        self.assertEqual(n.time.strftime("%Y-%m-%d", n.time.gmtime(d["last"])), "2026-12-06")
+
+    def test_unknown_track_has_no_plays(self):
+        d = self.k._fetch("Nobody", "", "Nothing Here")
+        self.assertEqual((d["track"], d["artist"], d["album"]), (0, 0, 0))
+        self.assertIsNone(d["first"])
+
+    def test_album_plays_for_idle_screen(self):
+        self.assertEqual(self.k.album_plays("Crowded House", "Intriguer"), 173)
+
+    def test_recent_listens_shape(self):
+        recent = self.k.recent()
+        self.assertEqual(recent[0]["title"], "In The Lowlands")
+        self.assertEqual(recent[0]["artist"], "Crowded House")
+        self.assertEqual(recent[0]["uts"], 1796685276)
+
+    def test_lookup_text(self):
+        self.k.cache[("Crowded House", "Intriguer", "In The Lowlands")] = {
+            "t": n.time.time(), "data": self.k._fetch("Crowded House", "Intriguer", "In The Lowlands")}
+        out = self.k.lookup("Crowded House", "Intriguer", "In The Lowlands")
+        self.assertIn("15 plays of this track", out["text"])
+        self.assertIn("173 plays of the album", out["text"])
+        self.assertIn("1,765 plays of Crowded House", out["text"])
+        self.assertTrue(out["history"].startswith("First scrobbled March 2005"))
+
+    def test_not_ready_without_an_address(self):
+        self.assertFalse(n.Koito("").ready)
+        self.assertIsNone(n.Koito("").lookup("A", "B", "C"))
+
+    def test_day_tracks(self):
+        rows = self.k.day_tracks(time.mktime((2019, 12, 31, 0, 0, 0, 0, 0, -1)), time.mktime((2019, 12, 31, 23, 59, 59, 0, 0, -1)))
+        self.assertEqual(rows[0], ("Turnpike Troubadours", "", "The Mercury"))
+        self.assertEqual(len(rows), 3)
+
+    def test_on_this_day_uses_koito(self):
+        saved = dict(n.ON_THIS_DAY)
+        try:
+            with mock.patch.object(n, "KOITO", self.k):
+                n.ON_THIS_DAY.update({"date": "", "entry": None, "fetching": False})
+                n._fetch_on_this_day()
+            entry = n.ON_THIS_DAY["entry"]
+            self.assertIsNotNone(entry)
+            self.assertEqual(entry["year"], 2019)
+            self.assertIn(entry["title"], ("The Mercury", "Other"))
+        finally:
+            n.ON_THIS_DAY.update(saved)
+
+    def test_scrobble_confirmation_names_koito(self):
+        with mock.patch.object(n, "DATA_SOURCE", "koito"):
+            self.assertEqual(n.ScrobbleWatch.scrobbled_by("tidalconnect"), "Koito")
+            self.assertEqual(n.ScrobbleWatch.scrobbled_by("mpd"), "Koito")
+
+    def test_own_scrobbler_is_off_with_koito(self):
+        self.assertEqual(n.DATA_SOURCE, "koito")
+        self.assertFalse(n.Scrobbler().enabled)
+
+    def test_save_settings_stores_koito_address(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            with open(path, "w") as f:
+                json.dump({}, f)
+            with mock.patch.object(n, "CONFIG_FILE", path), mock.patch.object(n, "restart_soon"):
+                n.save_settings({"data_source": ["koito"], "koito_url": ["music.example.com/"]})
+                with open(path) as f:
+                    saved = json.load(f)
+                self.assertEqual(saved["data_source"], "koito")
+                self.assertEqual(saved["koito_url"], "https://music.example.com")
+                n.save_settings({"data_source": ["nonsense"], "koito_url": [""]})
+                with open(path) as f:
+                    self.assertEqual(json.load(f)["data_source"], "koito")
 
 
 if __name__ == "__main__":

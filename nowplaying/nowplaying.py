@@ -9,6 +9,7 @@ Uses only the Python standard library.
 """
 
 import base64
+import calendar
 import glob
 import hashlib
 import html
@@ -26,7 +27,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.13.0"
+VERSION = "1.14.0"
 
 # A short fingerprint of this file's own bytes, computed once at startup. Unlike
 # VERSION (which only changes when someone remembers to bump it), this changes on
@@ -137,6 +138,14 @@ LASTFM_SCROBBLE = CONFIG.get("lastfm_scrobble", True)
 # Master switch: off stops every Last.fm feature and request, but keeps the
 # username, key, secret and connection saved for when it's switched back on.
 LASTFM_ON = bool(CONFIG.get("lastfm_enabled", True))
+# Where play counts, history and scrobble checks come from: your own Koito
+# server (the default) or Last.fm.
+DATA_SOURCE = str(CONFIG.get("data_source", "koito")).strip().lower()
+if DATA_SOURCE not in ("koito", "lastfm"):
+    DATA_SOURCE = "koito"
+KOITO_URL = str(CONFIG.get("koito_url", "") or "").strip().rstrip("/")
+if KOITO_URL.startswith("PASTE") or KOITO_URL.startswith("your-"):
+    KOITO_URL = ""
 if LASTFM_KEY.startswith("PASTE"):
     LASTFM_KEY = ""                  # placeholder not filled in yet
 if LASTFM_SECRET.startswith("PASTE"):
@@ -880,6 +889,16 @@ class LastFM:
         if user and key:
             threading.Thread(target=self._loop, daemon=True).start()
 
+    source_name = "Last.fm"
+
+    @property
+    def ready(self):
+        return bool(self.user and self.key)
+
+    def album_plays(self, artist, album):
+        al = self._call("album.getInfo", artist=artist, album=album).get("album", {})
+        return self._count(al.get("userplaycount"))
+
     def _call(self, method, **params):
         params.update({"method": method, "api_key": self.key, "username": self.user,
                        "autocorrect": 1, "format": "json"})
@@ -1020,7 +1039,176 @@ class LastFM:
                 "history": hist[:1].upper() + hist[1:]}
 
 
-LASTFM = LastFM(LASTFM_USER, LASTFM_KEY) if LASTFM_ON else LastFM("", "")
+
+# ---------------- Koito play counts ----------------
+# Koito is a self-hosted scrobble server. Its listening history is public, so
+# the page only reads it. The same lookup() as Last.fm, so the rest of the page
+# doesn't care which one is in use. The same song can exist under more than one
+# id in Koito (for example one imported and one scrobbled live), so every
+# matching id is counted and the totals are added up.
+
+class Koito(LastFM):
+    source_name = "Koito"
+
+    def __init__(self, url):
+        self.url = url
+        self.user = url
+        self.key = "koito"
+        self.lock = threading.Lock()
+        self.cache = {}
+        self.queue = []
+        self.error = ""
+        self.failed_at = 0
+        if url:
+            threading.Thread(target=self._loop, daemon=True).start()
+
+    @property
+    def ready(self):
+        return bool(self.url)
+
+    # --- talking to Koito ---
+    def _get(self, path, **params):
+        query = urllib.parse.urlencode(params)
+        req = urllib.request.Request(self.url + "/apis/web/v1/" + path + ("?" + query if query else ""),
+                                     headers={"User-Agent": "VolumioNowPlaying/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def _listens(self, **params):
+        params.setdefault("period", "all_time")
+        return self._get("listens", **params)
+
+    def _total(self, **filters):
+        return self._count(self._listens(limit=1, **filters).get("total_record_count"))
+
+    @staticmethod
+    def _when(text):
+        try:
+            return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
+        except (TypeError, ValueError):
+            return None
+
+    def _times(self, total, **filters):
+        """(the two newest listen times, the oldest listen time) for these filters."""
+        newest = [self._when(i.get("time")) for i in self._listens(limit=2, **filters).get("items") or []]
+        newest = [t for t in newest if t]
+        oldest = None
+        for page in ([total, total - 1] if total > 1 else [1]):
+            items = self._listens(limit=1, page=page, **filters).get("items") or []
+            if items:
+                oldest = self._when(items[0].get("time"))
+                break
+        return newest, oldest
+
+    @staticmethod
+    def _artist_ok(names, artist):
+        a = norm(artist)
+        for n in names:
+            b = norm(n)
+            if b == a or contains_words(a, b) or contains_words(b, a):
+                return True
+        return False
+
+    @staticmethod
+    def _names(item):
+        out = []
+        for a in item.get("artists") or []:
+            out.append(a.get("name", "") if isinstance(a, dict) else str(a))
+        return out
+
+    def _track_ids(self, artist, title):
+        ids, wanted = [], norm(clean_title(title))
+        for q in dict.fromkeys([title, clean_title(title)]):
+            for t in self._get("search", q=q).get("tracks") or []:
+                if norm(clean_title(t.get("title", ""))) == wanted and \
+                        self._artist_ok(self._names(t), artist) and t["id"] not in ids:
+                    ids.append(t["id"])
+        return ids
+
+    def _artist_ids(self, artist):
+        return [a["id"] for a in self._get("search", q=artist).get("artists") or []
+                if norm(a.get("name", "")) == norm(artist)]
+
+    def _album_ids(self, artist, album):
+        ids, wanted = [], norm(clean_title(album))
+        for q in dict.fromkeys([album, clean_title(album)]):
+            for a in self._get("search", q=q).get("albums") or []:
+                names = self._names(a)
+                if norm(clean_title(a.get("title", ""))) == wanted and \
+                        (not names or self._artist_ok(names, artist)) and a["id"] not in ids:
+                    ids.append(a["id"])
+        return ids
+
+    def _sum(self, key, ids):
+        return sum(self._total(**{key: i}) for i in ids)
+
+    def _fetch(self, artist, album, title):
+        data = {"track": 0, "loved": False, "artist": 0, "album": 0, "first": None, "last": None}
+        try:
+            ids = self._track_ids(artist, title)
+            times_new, times_old = [], []
+            for i in ids:
+                n = self._total(track_id=i)
+                data["track"] += n
+                if n:
+                    newest, oldest = self._times(n, track_id=i)
+                    times_new += newest
+                    if oldest:
+                        times_old.append(oldest)
+            if times_old:
+                data["first"] = min(times_old)
+                times_new.sort(reverse=True)
+                # If the newest listen is this play, use the one before it
+                if times_new and time.time() - times_new[0] < 20 * 60:
+                    data["last"] = times_new[1] if len(times_new) > 1 else None
+                elif times_new:
+                    data["last"] = times_new[0]
+        except Exception as e:
+            self.error = "tracks: %s" % e
+        try:
+            data["artist"] = self._sum("artist_id", self._artist_ids(artist))
+        except Exception as e:
+            self.error = "artist: %s" % e
+        if album:
+            try:
+                data["album"] = self._sum("album_id", self._album_ids(artist, album))
+            except Exception as e:
+                self.error = "album: %s" % e
+        return data
+
+    def album_plays(self, artist, album):
+        return self._sum("album_id", self._album_ids(artist, album))
+
+    def recent(self):
+        """The newest listens, in the same shape the scrobble watcher expects."""
+        out = []
+        for it in self._listens(limit=20).get("items") or []:
+            uts = self._when(it.get("time"))
+            track = it.get("track") or {}
+            if uts:
+                out.append({"uts": uts, "title": track.get("title") or "",
+                            "artist": ", ".join(self._names(track))})
+        return out
+
+    def day_tracks(self, start, end):
+        """(artist, album, title) for what you played between two Unix times."""
+        res = self._listens(**{"from": int(start), "to": int(end), "limit": 50})
+        out = []
+        for it in res.get("items") or []:
+            t = it.get("track") or {}
+            names = self._names(t)
+            if names and t.get("title"):
+                out.append((", ".join(names), "", t["title"]))
+        return out
+
+
+
+
+KOITO = Koito(KOITO_URL)
+if DATA_SOURCE == "koito":
+    LASTFM = KOITO
+else:
+    LASTFM = LastFM(LASTFM_USER, LASTFM_KEY) if LASTFM_ON else LastFM("", "")
 
 
 # ---------------- LG TV keep-alive ----------------
@@ -2073,9 +2261,9 @@ def health():
             problems.append("Discogs: can't load your collection")
         elif not DISCOGS.releases and now - STARTED > 180:
             problems.append("Discogs: no records loaded")
-    if LASTFM.user and LASTFM.key and LASTFM.failed_at and now - LASTFM.failed_at < PROBLEM_WINDOW:
-        problems.append("Last.fm: lookups failing")
-    if LASTFM_ON and CONFIG.get("lastfm_scrobble", True) and LASTFM_KEY and LASTFM_SECRET and not LASTFM_SESSION:
+    if LASTFM.ready and LASTFM.failed_at and now - LASTFM.failed_at < PROBLEM_WINDOW:
+        problems.append("%s: lookups failing" % LASTFM.source_name)
+    if DATA_SOURCE == "lastfm" and LASTFM_ON and CONFIG.get("lastfm_scrobble", True) and LASTFM_KEY and LASTFM_SECRET and not LASTFM_SESSION:
         problems.append("Scrobbling: not connected")
     elif SCROBBLER.enabled and SCROBBLER.error_at and now - SCROBBLER.error_at < PROBLEM_WINDOW:
         problems.append("Scrobbling: " + ("sending failed" if "Scrobble" in SCROBBLER.error else "Last.fm error"))
@@ -2126,6 +2314,16 @@ def _fetch_on_this_day():
             if not rng:
                 continue
             start, end, year = rng
+            if DATA_SOURCE == "koito":
+                try:
+                    rows = KOITO.day_tracks(start, end)
+                except Exception as e:
+                    KOITO.error = "on this day: %s" % e
+                    continue
+                for artist, album, title in rows:
+                    candidates.append({"artist": artist, "album": album, "title": title,
+                                       "years_ago": years_back, "year": year})
+                continue
             try:
                 data = LASTFM._call("user.getRecentTracks",
                                      **{"from": int(start), "to": int(end), "limit": 50})
@@ -2154,7 +2352,7 @@ def _fetch_on_this_day():
 def on_this_day_info():
     """Cached per calendar day; kicks off a background fetch once a day."""
     today = time.strftime("%Y-%m-%d")
-    if ON_THIS_DAY["date"] != today and not ON_THIS_DAY["fetching"] and LASTFM.user and LASTFM.key:
+    if ON_THIS_DAY["date"] != today and not ON_THIS_DAY["fetching"] and LASTFM.ready:
         threading.Thread(target=_fetch_on_this_day, daemon=True).start()
     entry = ON_THIS_DAY["entry"]
     if not entry or ON_THIS_DAY["date"] != today:
@@ -2165,8 +2363,7 @@ def on_this_day_info():
 def idle_album_plays(rid, artist, title):
     """Look up how often you've played the suggested album (in the background)."""
     try:
-        al = LASTFM._call("album.getInfo", artist=artist, album=title).get("album", {})
-        count = LASTFM._count(al.get("userplaycount"))
+        count = LASTFM.album_plays(artist, title)
     except Exception:
         count = None
     with IDLE_LOCK:
@@ -2217,7 +2414,7 @@ def idle_info(state):
             IDLE["rid"] = pick["id"]
             IDLE["recent"] = (IDLE["recent"] + [pick["id"]])[-30:]
         rid = IDLE["rid"]
-        fetch_plays = need_pick and bool(LASTFM.user) and bool(LASTFM.key) and rid not in IDLE["plays"]
+        fetch_plays = need_pick and LASTFM.ready and rid not in IDLE["plays"]
         plays = IDLE["plays"].get(rid)
 
     if need_pick:
@@ -2237,7 +2434,8 @@ def idle_info(state):
     elif plays == 0:
         plays_text = "You haven't scrobbled this album yet"
     else:
-        plays_text = "%s play%s of this album on Last.fm" % ("{:,}".format(plays), "" if plays == 1 else "s")
+        plays_text = "%s play%s of this album on %s" % ("{:,}".format(plays), "" if plays == 1 else "s",
+                                                          LASTFM.source_name)
     with ART_LOCK:
         has_cover = bool(IDLE_ART["url"])
     return {
@@ -3808,11 +4006,11 @@ class Scrobbler:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.enabled = bool(LASTFM_ON and LASTFM_SCROBBLE and LASTFM_SESSION)
+        self.enabled = bool(DATA_SOURCE == "lastfm" and LASTFM_ON and LASTFM_SCROBBLE and LASTFM_SESSION)
         self.creds = {"api_key": LASTFM_SESSION_DATA.get("api_key"),
                       "secret": LASTFM_SESSION_DATA.get("secret")}
         self.error_at = 0
-        self.status = ("Off" if not LASTFM_ON else "Not connected" if not LASTFM_SESSION
+        self.status = ("Off" if (not LASTFM_ON or DATA_SOURCE != "lastfm") else "Not connected" if not LASTFM_SESSION
                        else ("On" if self.enabled else "Off"))
         self.error = ""
         self.last_scrobble = ""
@@ -3955,7 +4153,7 @@ class ScrobbleWatch:
         self.misses = 0
         self.miss_service = ""
         self.error = ""
-        self.enabled = bool(self.user and self.key)
+        self.enabled = bool(KOITO_URL) if DATA_SOURCE == "koito" else bool(self.user and self.key)
         if self.enabled:
             threading.Thread(target=self._loop, daemon=True).start()
 
@@ -3963,6 +4161,8 @@ class ScrobbleWatch:
     @staticmethod
     def scrobbled_by(service):
         svc = (service or "").lower()
+        if DATA_SOURCE == "koito":
+            return "Koito"                  # your own scrobbler sends every play, Connect services included
         if "connect" in svc:
             if "tidal" in svc:
                 return "Tidal"
@@ -4035,6 +4235,8 @@ class ScrobbleWatch:
                 self.pending.append(c)
 
     def _recent(self):
+        if DATA_SOURCE == "koito":
+            return KOITO.recent()
         params = {"method": "user.getRecentTracks", "user": self.user, "api_key": self.key,
                   "limit": 20, "format": "json"}
         data = lastfm_get("https://ws.audioscrobbler.com/2.0/?" + urllib.parse.urlencode(params))
@@ -4096,10 +4298,11 @@ class ScrobbleWatch:
     def problem(self):
         if self.misses < self.MISSES_TO_WARN:
             return ""
-        by = self.scrobbled_by(self.miss_service)
-        if by == "Tidal":
-            return "Scrobbling: Tidal Connect tracks aren't reaching Last.fm"
-        return "Scrobbling: the last %d tracks didn't reach Last.fm" % self.misses
+        svc = (self.miss_service or "").lower()
+        name = LASTFM.source_name
+        if "connect" in svc and "tidal" in svc:
+            return "Scrobbling: Tidal Connect tracks aren't reaching %s" % name
+        return "Scrobbling: the last %d tracks didn't reach %s" % (self.misses, name)
 
     def debug(self):
         return {"enabled": self.enabled, "waiting_for": len(self.pending),
@@ -4354,6 +4557,11 @@ def save_settings(form):
             message, message_ok = "Couldn't look up the TV's MAC address: %s" % e, False
             print("TV MAC lookup failed: %s" % e, flush=True)
     cfg["lastfm_scrobble"] = bool(val("lastfm_scrobble"))
+    cfg["data_source"] = val("data_source") if val("data_source") in ("koito", "lastfm") else "koito"
+    koito = val("koito_url").rstrip("/")
+    if koito and not re.match(r"^https?://", koito, re.I):
+        koito = "https://" + koito
+    cfg["koito_url"] = koito
     cfg["lastfm_enabled"] = bool(val("lastfm_enabled"))
     cfg["update_check"] = bool(val("update_check"))
     try:
@@ -4456,6 +4664,18 @@ def settings_page(saved=False, message="", message_ok=True):
           '<div class="help">When ticked, the number above is ignored and the message stays up, slightly faded, until the track changes.</div>'
           % checked("toast_until_next", False))
 
+    ds_opts = "".join('<option value="%s"%s>%s</option>' % (v, " selected" if v == DATA_SOURCE else "", t)
+                      for v, t in (("koito", "Koito (your own scrobble server)"), ("lastfm", "Last.fm")))
+    datasource_html = (
+        '<h2>Data source</h2>'
+        '<label>Play counts, history, "On this day" and scrobble checks come from<select name="data_source">%s</select></label>'
+        '<label>Koito address<input type="text" name="koito_url" value="%s" '
+        'placeholder="https://music.example.com" autocomplete="off"></label>'
+        '<div class="help">Koito only needs to be reachable: the page reads your public listening history, so there is no key. '
+        'With Koito, your own scrobbler sends the plays, so this page\'s Last.fm scrobbling stays off. '
+        'The Last.fm section below is only used when Last.fm is chosen here.</div>'
+        % (ds_opts, e(KOITO_URL)))
+
     labels = {"normal": "Normal", "pixel": "Pixel art", "duotone": "Duotone", "bw": "Black and white",
               "halftone": "Halftone", "vinyl": "Spinning vinyl", "cd": "CD", "cassette": "Cassette"}
     style_opts = "".join('<option value="%s"%s>%s</option>' % (
@@ -4555,11 +4775,13 @@ document.getElementById('restorebtn').onclick = function () {
     status = [
         ("Discogs", ("%d records loaded" % d["releases_loaded"]) if d["user"] else "Not set up",
          d.get("error")),
-        ("Last.fm", "Off" if not LASTFM_ON else "Connected" if LASTFM.user and LASTFM.key else "Not set up",
+        (LASTFM.source_name,
+         "Off" if (DATA_SOURCE == "lastfm" and not LASTFM_ON) else "Connected" if LASTFM.ready else "Not set up",
          LASTFM.error),
         ("LG TV", ("%s%s" % (t["status"], " (paired)" if t["paired"] else "")) if t["enabled"] else "Off",
          t.get("error")),
         ("Scrobbling",
+         "Sent by your Koito scrobbler, not this page" if DATA_SOURCE == "koito" else
          ("Off" if not sc["enabled"] else
           ("On" + ((" \u00b7 last: " + sc["last_scrobble"]) if sc["last_scrobble"] else "")
            + (" \u00b7 skipping %s" % sc["current_service"] if sc["skipping_current"] else "")))
@@ -4633,6 +4855,7 @@ document.getElementById('restorebtn').onclick = function () {
 <table>%s</table>
 
 <form method="post" action="/settings">
+%s
 <h2>Discogs</h2>
 <label>Username<input type="text" name="discogs_user" value="%s" autocomplete="off"></label>
 %s
@@ -4640,7 +4863,7 @@ document.getElementById('restorebtn').onclick = function () {
 <label class="check"><input type="checkbox" name="buy_qr"%s> Show a QR code to buy records I don't own</label>
 <div class="help">Off by default. When on, records you don't own show a code under the cover that opens the cheapest Discogs listings on your phone.</div>
 
-<h2>Last.fm</h2>
+<h2>Last.fm (used only if chosen above)</h2>
 <label class="check"><input type="checkbox" name="lastfm_enabled"%s> Use Last.fm</label>
 <div class="help">Untick to stop play counts, "On this day" and scrobbling. Your username, keys and connection stay saved, so ticking it again brings everything back.</div>
 <label>Username<input type="text" name="lastfm_user" value="%s" autocomplete="off"></label>
@@ -4687,7 +4910,7 @@ document.getElementById('restorebtn').onclick = function () {
 <p class="foot">Version %s \u00b7 <a href="%s" target="_blank" style="color:#9fb4ff">What's new</a><br>
 Anyone on your home network can open this page. Saved tokens are never shown.</p>
 </main></body></html>""" % (
-        banner, rows,
+        banner, rows, datasource_html,
         e(cfg.get("discogs_user", "") if not str(cfg.get("discogs_user", "")).startswith("your-") else ""),
         secret_field("discogs_token", "Personal access token",
                      'Needed for private collections and prices. Create one at '

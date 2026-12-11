@@ -1,6 +1,8 @@
 {
   "discogs_user": "your-discogs-username",
   "discogs_token": "PASTE-YOUR-DISCOGS-TOKEN-HERE",
+  "data_source": "koito",
+  "koito_url": "PASTE-YOUR-KOITO-ADDRESS-HERE",
   "lastfm_user": "your-lastfm-username",
   "lastfm_api_key": "PASTE-YOUR-LASTFM-API-KEY-HERE",
   "lastfm_secret": "PASTE-YOUR-LASTFM-SHARED-SECRET-HERE",
