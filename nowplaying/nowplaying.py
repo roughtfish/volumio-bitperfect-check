@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.14.0"
+VERSION = "1.15.1"
 
 # A short fingerprint of this file's own bytes, computed once at startup. Unlike
 # VERSION (which only changes when someone remembers to bump it), this changes on
@@ -3160,6 +3160,12 @@ PAGE = r"""<!DOCTYPE html>
   #artistrow.logoonly #artist { display: none; }
   #artistrow.logoonly #logo { height: 4.6vw; max-height: 4.6vw; max-width: 30vw; transform: none;
     margin: 0.5vw 0 0.6vw; }
+  /* HDMI input in place of the cover: the Now Playing webOS app draws the
+     picture over this spot, so the cover itself is hidden. */
+  body.hdmi #art { background: transparent !important; box-shadow: none !important;
+    -webkit-filter: none !important; filter: none !important; }
+  body.hdmi #art > * { visibility: hidden !important; }
+  body.hdmi #art::after { display: none !important; }
 </style>
 </head>
 <body>
@@ -3957,6 +3963,48 @@ setInterval(function () {
     .then(function (r) { if (r.ok) { location.reload(); } })
     .catch(function () {});
 }, 6 * 60 * 60 * 1000);
+
+// ---------- HDMI input in place of the cover ----------
+// Only inside the Now Playing webOS app, which shows the page in a frame.
+// The page tells the app where the cover is, and the app draws the TV's
+// HDMI input there (the page itself can't open the TV's inputs).
+(function () {
+  if (window.parent === window) { return; }
+  var last = '';
+  function sendArt(force) {
+    var a = document.getElementById('art');
+    if (!a) { return; }
+    var r = a.getBoundingClientRect();
+    var shown = r.width > 0 && r.height > 0 && getComputedStyle(a).display !== 'none';
+    var key = [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height), shown].join(',');
+    if (key === last && !force) { return; }
+    last = key;
+    window.parent.postMessage({ type: 'np-art', x: r.left, y: r.top, w: r.width, h: r.height, shown: shown }, '*');
+  }
+  // Often enough to follow the burn-in drift, and cheap when nothing moves
+  setInterval(sendArt, 250);
+  window.addEventListener('resize', function () { sendArt(true); });
+  window.addEventListener('message', function (e) {
+    var d = e.data || {};
+    if (d.type === 'np-hdmi') {
+      if (d.on) { document.body.classList.add('hdmi'); } else { document.body.classList.remove('hdmi'); }
+    } else if (d.type === 'np-hello') {
+      sendArt(true);
+    }
+  });
+  // Red switches between the HDMI input and the cover, OK makes the picture
+  // full screen and Back returns. Pass them on in case the remote's keys come
+  // to the page rather than the app; the app decides what each one does.
+  document.addEventListener('keydown', function (e) {
+    var k = e.keyCode;
+    if (k === 403 || k === 461) {
+      window.parent.postMessage({ type: 'np-key', key: k }, '*');
+    } else if (k === 13 && document.body.classList.contains('hdmi')) {
+      window.parent.postMessage({ type: 'np-key', key: k }, '*');
+    }
+  });
+  sendArt(true);
+})();
 
 update();
 startLive();

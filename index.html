@@ -6,11 +6,157 @@
 <style>
   html, body { margin: 0; padding: 0; background: #000; height: 100%; overflow: hidden; }
   iframe { border: 0; width: 100vw; height: 100vh; display: block; }
+  /* The HDMI picture, drawn over the page where the cover would be */
+  #hdmi { position: fixed; display: none; z-index: 2; background: #000; cursor: pointer; }
+  #hdmi video { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; }
+  #toast { position: fixed; left: 50%; bottom: 5vh; z-index: 3; transform: translateX(-50%);
+    padding: 0.8vw 1.6vw; border-radius: 0.6vw; background: rgba(0,0,0,0.75); color: #eee;
+    font: 1.3vw sans-serif; opacity: 0; transition: opacity 0.4s; pointer-events: none; }
+  #toast.show { opacity: 1; }
 </style>
 </head>
 <body>
   <!-- Points at the now-playing page served by nowplaying.py on the Volumio box.
        Address is hardcoded since it's on a DHCP reservation (192.168.1.174). -->
   <iframe id="now-playing" src="http://192.168.1.174:8080" allow="autoplay"></iframe>
+  <div id="hdmi"></div>
+  <div id="toast"></div>
+<script>
+// ---------- HDMI input in place of the cover ----------
+// The Red button switches between the TV's HDMI input and the album cover.
+// The page (1.15.1 or later) reports where its cover is; the whole 16:9
+// picture is fitted inside that square, nothing cropped. Click the picture
+// (or press OK) for full screen, and Back to return.
+var HDMI_INPUT = 3;
+var RED = 403, OK = 13, BACK = 461;
+var SETTING = 'np.hdmi';
+
+var frame = document.getElementById('now-playing');
+var box = document.getElementById('hdmi');
+var toastEl = document.getElementById('toast');
+var on = false, live = false, full = false, video = null, art = null, startTimer = null, toastTimer = null;
+try { on = localStorage.getItem(SETTING) === '1'; } catch (e) {}
+
+function tellPage(msg) {
+  try { frame.contentWindow.postMessage(msg, '*'); } catch (e) {}
+}
+
+function toast(text) {
+  toastEl.textContent = text;
+  toastEl.className = 'show';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { toastEl.className = ''; }, 3000);
+}
+
+function place() {
+  if (live && full) {
+    box.style.left = '0px'; box.style.top = '0px';
+    box.style.width = '100vw'; box.style.height = '100vh';
+    box.style.display = 'block';
+    return;
+  }
+  if (!live || !art || !art.shown) { box.style.display = 'none'; return; }
+  var w = art.w, h = w * 9 / 16;
+  if (h > art.h) { h = art.h; w = h * 16 / 9; }
+  box.style.left = Math.round(art.x + (art.w - w) / 2) + 'px';
+  box.style.top = Math.round(art.y + (art.h - h) / 2) + 'px';
+  box.style.width = Math.round(w) + 'px';
+  box.style.height = Math.round(h) + 'px';
+  box.style.display = 'block';
+}
+
+function stop() {
+  clearTimeout(startTimer);
+  if (video) {
+    try { video.pause(); } catch (e) {}
+    video.innerHTML = '';
+    try { video.load(); } catch (e) {}
+    box.innerHTML = '';
+    video = null;
+  }
+  live = false;
+  full = false;
+  place();
+  tellPage({ type: 'np-hdmi', on: false });
+}
+
+// No picture: put the cover back. The setting stays on, so the next launch
+// (or the next press of Red) tries again.
+function noSignal() {
+  if (!video) { return; }
+  stop();
+  toast('HDMI ' + HDMI_INPUT + ': no picture, showing the cover');
+}
+
+function start() {
+  if (video) { return; }
+  video = document.createElement('video');
+  video.autoplay = true;
+  var src = document.createElement('source');
+  src.type = 'service/webos-external';
+  src.src = 'ext://hdmi:' + HDMI_INPUT;
+  video.appendChild(src);
+  video.addEventListener('playing', function () {
+    clearTimeout(startTimer);
+    live = true;
+    place();
+    // Only hide the cover once there's a picture to show instead
+    tellPage({ type: 'np-hdmi', on: true });
+  });
+  video.addEventListener('error', noSignal);
+  src.addEventListener('error', noSignal);
+  box.appendChild(video);
+  try { video.load(); } catch (e) {}
+  startTimer = setTimeout(function () { if (!live) { noSignal(); } }, 6000);
+}
+
+function setFull(value) {
+  if (!live || full === value) { return; }
+  full = value;
+  place();
+  if (full) { toast('Press Back to return'); }
+}
+
+function onKey(k) {
+  if (k === RED) { setOn(!on); return true; }
+  if (k === OK && live && !full) { setFull(true); return true; }
+  if (k === BACK && full) { setFull(false); return true; }
+  return false;
+}
+
+function setOn(value) {
+  on = value;
+  try { localStorage.setItem(SETTING, on ? '1' : '0'); } catch (e) {}
+  if (on) { start(); toast('HDMI ' + HDMI_INPUT + ' in place of the cover'); }
+  else { stop(); toast('Album cover'); }
+}
+
+window.addEventListener('message', function (e) {
+  var d = e.data || {};
+  if (d.type === 'np-art') { art = d; place(); }
+  else if (d.type === 'np-key') { onKey(d.key); }
+});
+
+document.addEventListener('keydown', function (e) {
+  if (onKey(e.keyCode)) { e.preventDefault(); }
+});
+
+// After the page (re)loads, ask where the cover is and restore its state
+box.addEventListener('click', function () { setFull(!full); });
+
+frame.addEventListener('load', function () {
+  tellPage({ type: 'np-hello' });
+  tellPage({ type: 'np-hdmi', on: live });
+});
+
+// Let go of the input while the app is in the background
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden) { stop(); }
+  else if (on) { start(); }
+});
+document.addEventListener('webOSRelaunch', function () { if (on && !video) { start(); } });
+
+if (on) { start(); }
+</script>
 </body>
 </html>

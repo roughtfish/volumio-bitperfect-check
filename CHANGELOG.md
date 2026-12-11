@@ -10,6 +10,18 @@ Version numbers follow the pattern **major.minor.fix**:
 
 To update, run the installer again. Your settings are kept.
 
+## 1.15.1 (11 December 2026)
+
+### Added
+
+- **Full-screen HDMI picture** (webOS app 1.2.0). Click the HDMI picture with the Magic Remote pointer, or press **OK**, and it fills the screen, for when you need to read something on it. Press **Back** to put it back in the cover's place. The page stays open underneath, so going back is instant.
+
+## 1.15.0 (11 December 2026)
+
+### Added
+
+- **HDMI input in place of the cover** (webOS app 1.1.0). In the Now Playing app on an LG TV, press **Red** to show the TV's HDMI 3 input where the album cover would be, and Red again to bring the cover back. The whole 16:9 picture is fitted inside the cover's square, nothing cropped, and it follows the cover on the playing and idle screens. The app remembers the choice. If HDMI 3 has no picture, the cover comes back and a short message says why. The page only reports where its cover is; the app draws the picture, because only an installed app can open the TV's inputs. To use another input, change `HDMI_INPUT` in `index.html` and repackage the app.
+
 ## 1.14.0 (11 December 2026)
 
 ### Added
