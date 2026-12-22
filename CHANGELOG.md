@@ -10,6 +10,17 @@ Version numbers follow the pattern **major.minor.fix**:
 
 To update, run the installer again. Your settings are kept.
 
+## 1.16.2 (22 December 2026)
+
+### Fixed
+
+- With lyrics on, the HDMI picture now comes back while the idle screen is showing.
+- The play counts panel and "On This Day" name the source in use (Koito or Last.fm) instead of always saying Last.fm.
+- Lyrics and play counts are no longer looked up a second time while the first lookup is still running.
+- After skipping through several tracks, lyrics for the one playing are looked up first.
+- "Connect to Last.fm" shows its confirmation page again instead of dropping the connection.
+- Turning on "Allow lyrics" takes effect on the track already playing.
+
 ## 1.16.1 (22 December 2026)
 
 ### Changed

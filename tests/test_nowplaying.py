@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -1505,6 +1506,63 @@ class LyricsLookup(unittest.TestCase):
         html = n.settings_page()
         self.assertIn('name="lyrics_enabled"', html)
         self.assertIn('name="lyrics_offset"', html)
+
+
+class LookupQueues(unittest.TestCase):
+    def test_lyrics_in_flight_is_not_queued_again_and_newest_goes_first(self):
+        order, gate = [], threading.Event()
+
+        def find(obj, artist, title, album, duration):
+            order.append(title)
+            gate.wait(2)
+            return {"status": "none"}
+        with mock.patch.object(n.Lyrics, "_find", find), mock.patch.object(n.Lyrics, "PAUSE", 0):
+            lyr = n.Lyrics()
+            lyr.lookup("A", "1")
+            time.sleep(0.1)
+            for t in ("1", "2", "3", "4", "5", "6", "7", "8"):
+                lyr.lookup("A", t)
+            self.assertLessEqual(len(lyr.queue), n.Lyrics.QUEUE_MAX)
+            gate.set()
+            for _ in range(100):
+                if not lyr.busy:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(order.count("1"), 1)
+        self.assertEqual(order[1], "8")
+
+    def test_play_counts_in_flight_are_not_queued_again(self):
+        fetched, gate = [], threading.Event()
+
+        def fetch(obj, artist, album, title):
+            fetched.append(title)
+            gate.wait(3)
+            return {"track": 1, "loved": False, "artist": 1, "album": 1, "first": None, "last": None}
+        with mock.patch.object(n.Koito, "_fetch", fetch):
+            k = n.Koito("http://x")
+            k.lookup("A", "", "T")
+            time.sleep(0.8)
+            k.lookup("A", "", "T")
+            self.assertEqual(k.queue, [])
+            gate.set()
+            time.sleep(1)
+        self.assertEqual(fetched, ["T"])
+
+
+class LastfmCallback(unittest.TestCase):
+    def test_callback_page_is_served(self):
+        server = n.ThreadingHTTPServer(("127.0.0.1", 0), n.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/lastfm/callback?token=x" % server.server_port
+        try:
+            with mock.patch.object(n, "lastfm_finish_auth", lambda t: "mark"), \
+                    mock.patch.object(n, "restart_soon"):
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(url, timeout=5) as r:
+                    self.assertIn(b"Connected to Last.fm as mark", r.read())
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

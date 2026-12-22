@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.16.1"
+VERSION = "1.16.2"
 
 # A short fingerprint of this file's own bytes, computed once at startup. Unlike
 # VERSION (which only changes when someone remembers to bump it), this changes on
@@ -889,6 +889,7 @@ class LastFM:
         self.lock = threading.Lock()
         self.cache = {}                     # (artist, album, title) -> {"t": time, "data": {...}}
         self.queue = []
+        self.fetching = None                # the item being looked up right now
         self.error = ""
         self.failed_at = 0
         if user and key:
@@ -995,7 +996,7 @@ class LastFM:
             item = None
             with self.lock:
                 if self.queue:
-                    item = self.queue.pop(0)
+                    item = self.fetching = self.queue.pop(0)
             if item is None:
                 time.sleep(0.5)
                 continue
@@ -1009,6 +1010,7 @@ class LastFM:
                 self.failed_at = 0
             with self.lock:
                 self.cache[item] = {"t": time.time(), "data": data}
+                self.fetching = None
 
     def lookup(self, artist, album, title):
         if not (self.user and self.key and artist and title):
@@ -1017,7 +1019,7 @@ class LastFM:
         with self.lock:
             entry = self.cache.get(key)
             stale = not entry or time.time() - entry["t"] > LASTFM_REFRESH_MINUTES * 60
-            if stale and key not in self.queue:
+            if stale and key not in self.queue and key != self.fetching:
                 self.queue.append(key)
         if not entry:
             return {"text": "Checking scrobbles..."}
@@ -1062,6 +1064,7 @@ class Koito(LastFM):
         self.lock = threading.Lock()
         self.cache = {}
         self.queue = []
+        self.fetching = None
         self.error = ""
         self.failed_at = 0
         if url:
@@ -2312,12 +2315,14 @@ class Lyrics:
     TTL_NONE = 6 * 3600
     TTL_ERROR = 120
     MAX = 300
+    QUEUE_MAX = 5                 # tracks skipped past don't need looking up
     PAUSE = 1.0                   # seconds between requests: LRCLIB asks for one at a time
 
     def __init__(self):
         self.lock = threading.Lock()
         self.cache = {}           # key -> {"t": time, "ttl": seconds, "data": {...}}
         self.queue = []
+        self.fetching = None
         self.busy = False
         self.error = ""
 
@@ -2335,8 +2340,11 @@ class Lyrics:
             e = self.cache.get(key)
             if e and time.time() - e["t"] < e["ttl"]:
                 return e["data"]
-            if key not in [q[0] for q in self.queue]:
-                self.queue.append((key, artist, title, album or "", int(duration or 0)))
+            if key != self.fetching:
+                # The track asked for last is the one playing, so it goes first
+                self.queue = [q for q in self.queue if q[0] != key]
+                self.queue.insert(0, (key, artist, title, album or "", int(duration or 0)))
+                del self.queue[self.QUEUE_MAX:]
             if not self.busy:
                 self.busy = True
                 threading.Thread(target=self._work, daemon=True).start()
@@ -2349,6 +2357,7 @@ class Lyrics:
                     self.busy = False
                     return
                 key, artist, title, album, duration = self.queue.pop(0)
+                self.fetching = key
             try:
                 data, ttl = self._find(artist, title, album, duration), None
                 ttl = self.TTL_FOUND if data["status"] == "ok" else self.TTL_NONE
@@ -2358,6 +2367,7 @@ class Lyrics:
                 data, ttl = {"status": "error"}, self.TTL_ERROR
             with self.lock:
                 self.cache[key] = {"t": time.time(), "ttl": ttl, "data": data}
+                self.fetching = None
                 while len(self.cache) > self.MAX:
                     self.cache.pop(min(self.cache, key=lambda k: self.cache[k]["t"]))
             time.sleep(self.PAUSE)
@@ -3054,6 +3064,7 @@ def get_status(host):
         "health": health(),
         "idle": idle_info(state),
         "lyrics": {"enabled": LYRICS_ON, "offset": LYRICS_OFFSET},
+        "history_source": LASTFM.source_name,
         "buy": buy_qr(state),
         "scrobble_event": WATCH.last_event,
         "live": LIVE.connected,
@@ -3900,7 +3911,7 @@ function update() {
       var lf = document.getElementById('lastfm');
       if (s.lastfm && s.lastfm.text) {
         lf.style.display = 'block';
-        setText('llabel', s.lastfm.loved ? 'Last.fm \u2665' : 'Last.fm');
+        setText('llabel', (s.history_source || 'Last.fm') + (s.lastfm.loved ? ' \u2665' : ''));
         setText('ltext', s.lastfm.text);
         setText('lhist', s.lastfm.history || '');
       } else {
@@ -3990,7 +4001,7 @@ function update() {
         setText('idledetails', s.idle.album || '');
         setText('idleadded', '');
         setText('idleplays', '');
-        setText('idlecount', 'From your Last.fm scrobbles in ' + s.idle.year);
+        setText('idlecount', 'From your ' + (s.history_source || 'Last.fm') + ' scrobbles in ' + s.idle.year);
       } else if (idle) {
         document.body.classList.add('idle');
         document.querySelector('#idleinfo .prompt').textContent = 'Why not put this one on?';
@@ -4148,7 +4159,7 @@ function lyricsMessage(text) {
 function lyricsHidden() { return document.body.classList.contains('lyrics-none'); }
 
 function lyricsShow(shown) {
-  var visible = LY.on && shown;
+  var visible = LY.on && shown && !document.body.classList.contains('lyrics-hold');
   if (shown) { document.body.classList.remove('lyrics-none'); } else { document.body.classList.add('lyrics-none'); }
   if (visible) { document.body.classList.remove('hdmi'); }
   try { window.parent.postMessage({ type: 'np-lyrics', on: visible }, '*'); } catch (e) {}
@@ -4256,11 +4267,14 @@ function toggleLyrics() {
 
 function lyricsStatus(s) {
   lastS = s;
+  var wasEnabled = LY.enabled, wasHeld = document.body.classList.contains('lyrics-hold');
   LY.enabled = !!(s.lyrics && s.lyrics.enabled);
   LY.offset = (s.lyrics && s.lyrics.offset) || 0;
   if (s.idle && s.idle.active) { document.body.classList.add('lyrics-hold'); }
   else { document.body.classList.remove('lyrics-hold'); }
-  if (LY.on && lyricsKey(s) !== LY.key) { lyricsLoad(s); }
+  if (LY.on && wasHeld !== document.body.classList.contains('lyrics-hold')) { lyricsShow(!lyricsHidden()); }
+  // 6: also reload when lyrics are allowed or disallowed part way through a track
+  if (LY.on && (lyricsKey(s) !== LY.key || wasEnabled !== LY.enabled)) { lyricsLoad(s); }
 }
 
 document.addEventListener('keydown', function (e) {
@@ -4294,7 +4308,7 @@ document.getElementById('art').addEventListener('click', toggleLyrics);
     if (d.type === 'np-toggle-lyrics') {
       toggleLyrics();
     } else if (d.type === 'np-hdmi') {
-      if (d.on && (!LY.on || lyricsHidden())) { document.body.classList.add('hdmi'); } else { document.body.classList.remove('hdmi'); }
+      if (d.on && (!LY.on || lyricsHidden() || document.body.classList.contains('lyrics-hold'))) { document.body.classList.add('hdmi'); } else { document.body.classList.remove('hdmi'); }
     } else if (d.type === 'np-hello') {
       sendArt(true);
     }
@@ -5407,8 +5421,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps(DISCOGS.debug(), indent=2).encode("utf-8")
             self._send(200, "application/json", body)
         elif self.path.split("?", 1)[0] in ("/", "/index.html"):
-            html = PAGE.replace("__VERSION__", VERSION).replace("__BUILD__", BUILD_ID)
-            self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
+            page = PAGE.replace("__VERSION__", VERSION).replace("__BUILD__", BUILD_ID)
+            self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
         else:
             self._send(404, "text/plain", b"Not found")
 
