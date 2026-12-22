@@ -10,6 +10,13 @@ Version numbers follow the pattern **major.minor.fix**:
 
 To update, run the installer again. Your settings are kept.
 
+## 1.16.0 (22 December 2026)
+
+### Added
+
+- **Lyrics.** Press **Yellow** on the TV remote (or **L** on a keyboard, or click the album cover) to show the song's lyrics in place of the cover. Press again for the cover. Lyrics come from LRCLIB (free, no account), are looked up and cached by the page's server, and scroll in time with the music when synced lyrics exist (plain lyrics scroll by progress). Off by default: tick **Allow lyrics** on the settings page. A **Timing** setting nudges the lyrics earlier or later.
+- The webOS app is now 1.3.0 and passes the Yellow button to the page. The HDMI picture steps aside while lyrics are showing. Package and install the new app to use Yellow on the remote; the included `.ipk` is the new build.
+
 ## 1.15.1 (11 December 2026)
 
 ### Added

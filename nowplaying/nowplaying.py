@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.15.1"
+VERSION = "1.16.0"
 
 # A short fingerprint of this file's own bytes, computed once at startup. Unlike
 # VERSION (which only changes when someone remembers to bump it), this changes on
@@ -60,6 +60,11 @@ try:
         CONFIG = json.load(f)
 except (OSError, ValueError):
     pass
+LYRICS_ON = bool(CONFIG.get("lyrics_enabled", False))      # lyrics view (off until switched on in settings)
+try:
+    LYRICS_OFFSET = max(-10.0, min(10.0, float(CONFIG.get("lyrics_offset", 0))))
+except (TypeError, ValueError):
+    LYRICS_OFFSET = 0.0
 TOAST_SECONDS = 8            # how long the scrobble message shows (0 = off)
 try:
     TOAST_SECONDS = max(0, min(60, int(CONFIG.get("toast_seconds", TOAST_SECONDS))))
@@ -2278,6 +2283,137 @@ def health():
     return {"ok": not problems, "problems": problems}
 
 
+# ---------------- Lyrics ----------------
+# Looks lyrics up on LRCLIB (a free, open lyrics database, no key needed), one
+# track at a time, and keeps them in memory. Synced lyrics have a time on every
+# line; otherwise the plain words are shown. Only used when switched on.
+
+LRCLIB_URL = "https://lrclib.net/api"
+LRC_TIME = re.compile(r"\[(\d+):(\d+)(?:[.:](\d+))?\]")
+
+
+def parse_lrc(text):
+    """'[01:23.45] words' lines -> sorted [[seconds, words], ...]."""
+    lines = []
+    for raw in (text or "").splitlines():
+        m = re.match(r"^\s*((?:\[\d+:\d+(?:[.:]\d+)?\])+)(.*)$", raw)
+        if not m:
+            continue                        # tags such as [ar:Artist], and blank lines
+        words = m.group(2).strip()
+        for mm, ss, frac in LRC_TIME.findall(m.group(1)):
+            sec = int(mm) * 60 + int(ss) + (int(frac) / float(10 ** len(frac)) if frac else 0.0)
+            lines.append([round(sec, 2), words])
+    lines.sort(key=lambda x: x[0])
+    return lines
+
+
+class Lyrics:
+    TTL_FOUND = 7 * 24 * 3600
+    TTL_NONE = 6 * 3600
+    TTL_ERROR = 120
+    MAX = 300
+    PAUSE = 1.0                   # seconds between requests: LRCLIB asks for one at a time
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache = {}           # key -> {"t": time, "ttl": seconds, "data": {...}}
+        self.queue = []
+        self.busy = False
+        self.error = ""
+
+    @staticmethod
+    def _key(artist, title, album, duration):
+        return (artist.strip().lower(), title.strip().lower(), (album or "").strip().lower(),
+                int(duration or 0))
+
+    def lookup(self, artist, title, album="", duration=0):
+        artist, title = (artist or "").strip(), (title or "").strip()
+        if not (artist and title):
+            return {"status": "none"}
+        key = self._key(artist, title, album, duration)
+        with self.lock:
+            e = self.cache.get(key)
+            if e and time.time() - e["t"] < e["ttl"]:
+                return e["data"]
+            if key not in [q[0] for q in self.queue]:
+                self.queue.append((key, artist, title, album or "", int(duration or 0)))
+            if not self.busy:
+                self.busy = True
+                threading.Thread(target=self._work, daemon=True).start()
+        return {"status": "loading"}
+
+    def _work(self):
+        while True:
+            with self.lock:
+                if not self.queue:
+                    self.busy = False
+                    return
+                key, artist, title, album, duration = self.queue.pop(0)
+            try:
+                data, ttl = self._find(artist, title, album, duration), None
+                ttl = self.TTL_FOUND if data["status"] == "ok" else self.TTL_NONE
+                self.error = ""
+            except Exception as e:
+                self.error = str(e)
+                data, ttl = {"status": "error"}, self.TTL_ERROR
+            with self.lock:
+                self.cache[key] = {"t": time.time(), "ttl": ttl, "data": data}
+                while len(self.cache) > self.MAX:
+                    self.cache.pop(min(self.cache, key=lambda k: self.cache[k]["t"]))
+            time.sleep(self.PAUSE)
+
+    def _get(self, path, **params):
+        url = LRCLIB_URL + path + "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "VolumioNowPlaying/%s (https://github.com/roughtfish/volumio-bitperfect-check)" % VERSION})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+
+    @staticmethod
+    def _shape(rec):
+        if not rec:
+            return None
+        if rec.get("instrumental"):
+            return {"status": "none", "instrumental": True}
+        synced = parse_lrc(rec.get("syncedLyrics") or "")
+        plain = (rec.get("plainLyrics") or "").strip()
+        if synced:
+            return {"status": "ok", "synced": synced, "plain": plain or None}
+        if plain:
+            return {"status": "ok", "synced": None, "plain": plain}
+        return None
+
+    def _find(self, artist, title, album, duration):
+        titles = list(dict.fromkeys([title, clean_title(title)]))
+        for t in titles:
+            params = {"artist_name": artist, "track_name": t}
+            if album:
+                params["album_name"] = album
+            if duration:
+                params["duration"] = duration
+            found = self._shape(self._get("/get", **params))
+            if found:
+                return found
+        for t in titles:
+            results = self._get("/search", track_name=t, artist_name=artist) or []
+            close = [r for r in results
+                     if not duration or abs((r.get("duration") or 0) - duration) <= 4]
+            close.sort(key=lambda r: 0 if r.get("syncedLyrics") else 1)
+            for r in close:
+                found = self._shape(r)
+                if found:
+                    return found
+        return {"status": "none"}
+
+
+LYRICS = Lyrics()
+
+
 # ---------------- Idle screen ----------------
 # When nothing has played for a couple of minutes, suggest a record from the
 # Discogs collection, changing every few minutes - or, once a day, something you
@@ -2917,6 +3053,7 @@ def get_status(host):
         "firmware": dac_firmware(),
         "health": health(),
         "idle": idle_info(state),
+        "lyrics": {"enabled": LYRICS_ON, "offset": LYRICS_OFFSET},
         "buy": buy_qr(state),
         "scrobble_event": WATCH.last_event,
         "live": LIVE.connected,
@@ -3165,6 +3302,19 @@ PAGE = r"""<!DOCTYPE html>
   body.hdmi #art { background: transparent !important; box-shadow: none !important;
     -webkit-filter: none !important; filter: none !important; }
   body.hdmi #art > * { visibility: hidden !important; }
+  /* Lyrics in place of the cover */
+  #lyrics { display: none; position: absolute; left: 0; top: 0; right: 0; bottom: 0; z-index: 5; overflow: hidden;
+    border-radius: 1.2vw; background: rgba(10, 10, 14, 0.92); border: 1px solid rgba(255, 255, 255, 0.08);
+    box-sizing: border-box; cursor: pointer; }
+  body.lyrics #lyrics { display: block; }
+  body.lyrics.lyrics-hold #lyrics { display: none; }
+  #lyricslist { position: absolute; left: 7%; right: 7%; top: 0; transition: transform 0.45s ease-out;
+    -webkit-transition: -webkit-transform 0.45s ease-out; }
+  #lyricslist .ly { font-size: 1.9vw; line-height: 1.3; margin: 0.9vw 0; color: #fff; opacity: 0.3;
+    transition: opacity 0.3s; }
+  #lyricslist .ly.cur { opacity: 1; font-weight: 600; }
+  #lyricslist .lymsg { font-size: 1.7vw; line-height: 1.4; color: #ddd; opacity: 0.8; text-align: center; margin-top: 16vw; }
+  #lyricslist .lyplain { font-size: 1.5vw; line-height: 1.45; color: #eee; white-space: pre-wrap; padding-top: 3vw; }
   body.hdmi #art::after { display: none !important; }
 </style>
 </head>
@@ -3176,7 +3326,7 @@ PAGE = r"""<!DOCTYPE html>
 <div id="health"><span class="dot"></span><span class="htext" id="htext"></span></div>
 <div id="ver">v__VERSION__ &middot; __BUILD__</div>
 <div id="wrap">
-  <div id="art"><canvas id="artpixel"></canvas><div id="record"><div class="label" id="recordlabel"></div><div class="hole"></div></div><div id="cd"><div class="print" id="cdprint"></div><div class="hub"></div></div><div id="cassette"><div class="label" id="cassettelabel"></div><div class="window"><div class="reel left"></div><div class="reel right"></div></div><div class="bottom"></div><div class="screw" style="top:3%;left:1.5%"></div><div class="screw" style="top:3%;right:1.5%"></div><div class="screw" style="bottom:4%;left:1.5%"></div><div class="screw" style="bottom:4%;right:1.5%"></div></div></div>
+  <div id="art"><canvas id="artpixel"></canvas><div id="record"><div class="label" id="recordlabel"></div><div class="hole"></div></div><div id="cd"><div class="print" id="cdprint"></div><div class="hub"></div></div><div id="cassette"><div class="label" id="cassettelabel"></div><div class="window"><div class="reel left"></div><div class="reel right"></div></div><div class="bottom"></div><div class="screw" style="top:3%;left:1.5%"></div><div class="screw" style="top:3%;right:1.5%"></div><div class="screw" style="bottom:4%;left:1.5%"></div><div class="screw" style="bottom:4%;right:1.5%"></div></div><div id="lyrics"><div id="lyricslist"></div></div></div>
   <div id="info">
     <div id="title">Loading...</div>
     <div id="artistrow"><div id="artist" class="ellipsis"></div><img id="logo" alt=""></div>
@@ -3759,6 +3909,7 @@ function update() {
 
       syncProgress(s);
       drawProgress();
+      lyricsStatus(s);
 
       // "Scan to buy" QR code (only when switched on in settings)
       var buy = s.buy;
@@ -3964,6 +4115,128 @@ setInterval(function () {
     .catch(function () {});
 }, 6 * 60 * 60 * 1000);
 
+// ---------- Lyrics ----------
+// Yellow on the remote (or L, or a click on the cover) shows the lyrics in place
+// of the cover. Lines with times follow the track; plain lyrics drift down it.
+var LY = { enabled: false, offset: 0, on: false, key: null, lines: null, plain: false, cur: -1, tries: 0, timer: null };
+try { LY.on = localStorage.getItem('np.lyrics') === '1'; } catch (e) {}
+if (LY.on) { document.body.classList.add('lyrics'); }
+var lastS = null;
+
+function lyricIndex(lines, t) {
+  var lo = 0, hi = lines.length - 1, ans = -1;
+  while (lo <= hi) {
+    var mid = (lo + hi) >> 1;
+    if (lines[mid][0] <= t) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
+  }
+  return ans;
+}
+
+function lyricsMessage(text) {
+  var list = document.getElementById('lyricslist');
+  list.innerHTML = '';
+  list.style.transform = '';
+  var d = document.createElement('div');
+  d.className = 'lymsg';
+  d.textContent = text;
+  list.appendChild(d);
+  LY.lines = null; LY.plain = false;
+}
+
+function lyricsKey(s) { return (s.artist || '') + '|' + (s.album || '') + '|' + (s.title || ''); }
+
+function lyricsLoad(s) {
+  clearTimeout(LY.timer);
+  var key = lyricsKey(s);
+  LY.key = key; LY.cur = -1; LY.tries = 0;
+  if (!LY.enabled) { lyricsMessage('Lyrics are switched off. Turn them on in the settings.'); return; }
+  if (!s.title || !s.artist) { lyricsMessage('Nothing playing'); return; }
+  lyricsMessage('Looking for lyrics\u2026');
+  var url = '/api/lyrics?artist=' + encodeURIComponent(s.artist) + '&title=' + encodeURIComponent(s.title)
+    + '&album=' + encodeURIComponent(s.album || '') + '&duration=' + encodeURIComponent(s.duration || 0);
+  (function ask() {
+    fetch(url, { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (LY.key !== key || !LY.on) { return; }
+        if (d.status === 'loading' && LY.tries++ < 20) { LY.timer = setTimeout(ask, 1500); return; }
+        var list = document.getElementById('lyricslist');
+        if (d.status === 'ok' && d.synced && d.synced.length) {
+          list.innerHTML = '';
+          for (var i = 0; i < d.synced.length; i++) {
+            var line = document.createElement('div');
+            line.className = 'ly';
+            line.textContent = d.synced[i][1] || '\u266a';
+            list.appendChild(line);
+          }
+          LY.lines = d.synced; LY.plain = false; LY.cur = -2;
+          lyricsTick();
+        } else if (d.status === 'ok' && d.plain) {
+          list.innerHTML = '';
+          var p = document.createElement('div');
+          p.className = 'lyplain';
+          p.textContent = d.plain;
+          list.appendChild(p);
+          LY.lines = null; LY.plain = true;
+          lyricsTick();
+        } else {
+          lyricsMessage(d.instrumental ? 'Instrumental' : d.status === 'error' ? "Couldn't reach the lyrics service"
+            : d.status === 'loading' ? 'Lyrics are taking too long' : d.status === 'off' ? 'Lyrics are switched off. Turn them on in the settings.' : 'No lyrics for this track');
+        }
+      })
+      .catch(function () { if (LY.key === key) { lyricsMessage("Couldn't load the lyrics"); } });
+  })();
+}
+
+function lyricsTick() {
+  if (!LY.on) { return; }
+  var box = document.getElementById('lyrics'), list = document.getElementById('lyricslist');
+  var el = elapsedNow() + LY.offset;
+  if (LY.plain) {
+    var extra = Math.max(0, list.scrollHeight - box.clientHeight * 0.85);
+    var f = pos.duration ? Math.min(1, Math.max(0, el / pos.duration)) : 0;
+    list.style.transform = 'translateY(' + (-f * extra) + 'px)';
+    return;
+  }
+  if (!LY.lines) { return; }
+  var i = lyricIndex(LY.lines, el);
+  if (i === LY.cur) { return; }
+  var kids = list.children;
+  if (LY.cur >= 0 && kids[LY.cur]) { kids[LY.cur].className = 'ly'; }
+  LY.cur = i;
+  if (i >= 0 && kids[i]) {
+    kids[i].className = 'ly cur';
+    list.style.transform = 'translateY(' + (box.clientHeight / 2 - (kids[i].offsetTop + kids[i].offsetHeight / 2)) + 'px)';
+  } else {
+    list.style.transform = 'translateY(' + (box.clientHeight * 0.45) + 'px)';
+  }
+}
+setInterval(lyricsTick, 250);
+
+function setLyrics(on) {
+  LY.on = on;
+  try { localStorage.setItem('np.lyrics', on ? '1' : '0'); } catch (e) {}
+  if (on) { document.body.classList.add('lyrics'); document.body.classList.remove('hdmi'); }
+  else { document.body.classList.remove('lyrics'); clearTimeout(LY.timer); }
+  try { window.parent.postMessage({ type: 'np-lyrics', on: on }, '*'); } catch (e) {}
+  if (on) { if (lastS) { lyricsLoad(lastS); } else { lyricsMessage('Looking for lyrics\u2026'); } }
+}
+
+function lyricsStatus(s) {
+  lastS = s;
+  LY.enabled = !!(s.lyrics && s.lyrics.enabled);
+  LY.offset = (s.lyrics && s.lyrics.offset) || 0;
+  if (s.idle && s.idle.active) { document.body.classList.add('lyrics-hold'); }
+  else { document.body.classList.remove('lyrics-hold'); }
+  if (LY.on && lyricsKey(s) !== LY.key) { lyricsLoad(s); }
+}
+
+document.addEventListener('keydown', function (e) {
+  if (e.ctrlKey || e.altKey || e.metaKey) { return; }
+  if (e.keyCode === 405 || e.keyCode === 76) { setLyrics(!LY.on); }
+});
+document.getElementById('art').addEventListener('click', function () { setLyrics(!LY.on); });
+
 // ---------- HDMI input in place of the cover ----------
 // Only inside the Now Playing webOS app, which shows the page in a frame.
 // The page tells the app where the cover is, and the app draws the TV's
@@ -3986,8 +4259,10 @@ setInterval(function () {
   window.addEventListener('resize', function () { sendArt(true); });
   window.addEventListener('message', function (e) {
     var d = e.data || {};
-    if (d.type === 'np-hdmi') {
-      if (d.on) { document.body.classList.add('hdmi'); } else { document.body.classList.remove('hdmi'); }
+    if (d.type === 'np-toggle-lyrics') {
+      setLyrics(!LY.on);
+    } else if (d.type === 'np-hdmi') {
+      if (d.on && !LY.on) { document.body.classList.add('hdmi'); } else { document.body.classList.remove('hdmi'); }
     } else if (d.type === 'np-hello') {
       sendArt(true);
     }
@@ -4605,6 +4880,11 @@ def save_settings(form):
             message, message_ok = "Couldn't look up the TV's MAC address: %s" % e, False
             print("TV MAC lookup failed: %s" % e, flush=True)
     cfg["lastfm_scrobble"] = bool(val("lastfm_scrobble"))
+    cfg["lyrics_enabled"] = bool(val("lyrics_enabled"))
+    try:
+        cfg["lyrics_offset"] = max(-10.0, min(10.0, float(val("lyrics_offset") or 0)))
+    except ValueError:
+        cfg["lyrics_offset"] = 0.0
     cfg["data_source"] = val("data_source") if val("data_source") in ("koito", "lastfm") else "koito"
     koito = val("koito_url").rstrip("/")
     if koito and not re.match(r"^https?://", koito, re.I):
@@ -4723,6 +5003,16 @@ def settings_page(saved=False, message="", message_ok=True):
         'With Koito, your own scrobbler sends the plays, so this page\'s Last.fm scrobbling stays off. '
         'The Last.fm section below is only used when Last.fm is chosen here.</div>'
         % (ds_opts, e(KOITO_URL)))
+    datasource_html += (
+        '<h2>Lyrics</h2>'
+        '<label class="check"><input type="checkbox" name="lyrics_enabled"%s> Allow lyrics</label>'
+        '<div class="help">Press <b>Yellow</b> on the remote (or <b>L</b> on a keyboard, or click the cover) to show the '
+        'lyrics in place of the cover, and again to bring the cover back. They come from LRCLIB, a free lyrics '
+        'database, so only tracks it knows have them. Not every track has lyrics with times; some only have the plain words.</div>'
+        '<label>Timing (seconds)<input type="number" name="lyrics_offset" min="-10" max="10" step="0.1" value="%s"></label>'
+        '<div class="help">If lines come up late, enter a positive number such as 0.5 to show each line earlier. '
+        'A negative number shows them later.</div>'
+        % (checked("lyrics_enabled", False), e(("%g" % LYRICS_OFFSET))))
 
     labels = {"normal": "Normal", "pixel": "Pixel art", "duotone": "Duotone", "bw": "Black and white",
               "halftone": "Halftone", "vinyl": "Spinning vinyl", "cd": "CD", "cassette": "Cassette"}
@@ -5002,6 +5292,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, ctype, data, cache=True)
             else:
                 self._send(404, "text/plain", b"No art")
+        elif self.path.startswith("/api/lyrics"):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+
+            def arg(name):
+                return (q.get(name) or [""])[0]
+            try:
+                duration = int(float(arg("duration") or 0))
+            except ValueError:
+                duration = 0
+            if not LYRICS_ON:
+                result = {"status": "off"}
+            else:
+                result = LYRICS.lookup(arg("artist"), arg("title"), arg("album"), duration)
+            self._send(200, "application/json", json.dumps(result).encode("utf-8"))
         elif self.path.startswith("/api/logo?") or self.path == "/api/logo":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             key = (q.get("a") or [""])[0]

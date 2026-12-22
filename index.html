@@ -24,17 +24,19 @@
 <script>
 // ---------- HDMI input in place of the cover ----------
 // The Red button switches between the TV's HDMI input and the album cover.
+// Yellow shows the lyrics in the cover's place (the page does that; the HDMI
+// picture just steps aside while they're showing).
 // The page (1.15.1 or later) reports where its cover is; the whole 16:9
 // picture is fitted inside that square, nothing cropped. Click the picture
 // (or press OK) for full screen, and Back to return.
 var HDMI_INPUT = 3;
-var RED = 403, OK = 13, BACK = 461;
+var RED = 403, YELLOW = 405, OK = 13, BACK = 461;
 var SETTING = 'np.hdmi';
 
 var frame = document.getElementById('now-playing');
 var box = document.getElementById('hdmi');
 var toastEl = document.getElementById('toast');
-var on = false, live = false, full = false, video = null, art = null, startTimer = null, toastTimer = null;
+var on = false, lyricsOn = false, live = false, full = false, video = null, art = null, startTimer = null, toastTimer = null;
 try { on = localStorage.getItem(SETTING) === '1'; } catch (e) {}
 
 function tellPage(msg) {
@@ -55,7 +57,7 @@ function place() {
     box.style.display = 'block';
     return;
   }
-  if (!live || !art || !art.shown) { box.style.display = 'none'; return; }
+  if (lyricsOn || !live || !art || !art.shown) { box.style.display = 'none'; return; }
   var w = art.w, h = w * 9 / 16;
   if (h > art.h) { h = art.h; w = h * 16 / 9; }
   box.style.left = Math.round(art.x + (art.w - w) / 2) + 'px';
@@ -119,6 +121,7 @@ function setFull(value) {
 
 function onKey(k) {
   if (k === RED) { setOn(!on); return true; }
+  if (k === YELLOW) { tellPage({ type: 'np-toggle-lyrics' }); return true; }
   if (k === OK && live && !full) { setFull(true); return true; }
   if (k === BACK && full) { setFull(false); return true; }
   return false;
@@ -135,6 +138,12 @@ window.addEventListener('message', function (e) {
   var d = e.data || {};
   if (d.type === 'np-art') { art = d; place(); }
   else if (d.type === 'np-key') { onKey(d.key); }
+  else if (d.type === 'np-lyrics') {
+    // Lyrics are shown where the cover is, so the HDMI picture steps aside
+    lyricsOn = !!d.on;
+    place();
+    if (!lyricsOn) { tellPage({ type: 'np-hdmi', on: live }); }
+  }
 });
 
 document.addEventListener('keydown', function (e) {

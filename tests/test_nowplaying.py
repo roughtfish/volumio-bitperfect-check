@@ -1379,5 +1379,133 @@ class KoitoSource(unittest.TestCase):
                     self.assertEqual(json.load(f)["data_source"], "koito")
 
 
+LRC_SAMPLE = "[ar:Someone]\n[00:12.50] First line\n[00:20.00]Second line\n[01:05.5][02:00.25]Chorus\n[00:30.00]\n"
+
+
+class FakeHttpError(urllib.error.HTTPError):
+    def __init__(self, code):
+        super().__init__("http://x", code, "err", {}, None)
+
+
+class LyricsLookup(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.pause = mock.patch.object(n.Lyrics, "PAUSE", 0)
+        self.pause.start()
+        self.lyr = n.Lyrics()
+
+    def tearDown(self):
+        self.pause.stop()
+
+    def fake(self, routes):
+        def opener(request, timeout=0):
+            url = request.full_url
+            self.calls.append(url)
+            for needle, result in routes:
+                if needle in url:
+                    if isinstance(result, Exception):
+                        raise result
+                    return FakeResponse(json.dumps(result).encode())
+            raise FakeHttpError(404)
+        return mock.patch.object(n.urllib.request, "urlopen", opener)
+
+    def wait(self, *args):
+        for _ in range(100):
+            out = self.lyr.lookup(*args)
+            if out["status"] != "loading":
+                return out
+            time.sleep(0.02)
+        self.fail("still loading")
+
+    def test_parse_lrc(self):
+        lines = n.parse_lrc(LRC_SAMPLE)
+        self.assertEqual(lines[0], [12.5, "First line"])
+        self.assertEqual([l[0] for l in lines], sorted(l[0] for l in lines))
+        self.assertEqual([l for l in lines if l[1] == "Chorus"], [[65.5, "Chorus"], [120.25, "Chorus"]])
+        self.assertIn([30.0, ""], lines)            # an empty line is kept as a gap
+        self.assertEqual(n.parse_lrc(""), [])
+
+    def test_synced_lyrics_found(self):
+        with self.fake([("/get?", {"syncedLyrics": LRC_SAMPLE, "plainLyrics": "plain words"})]):
+            out = self.wait("A", "T", "Al", 200)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["synced"][0], [12.5, "First line"])
+        self.assertIn("duration=200", self.calls[0])
+        self.assertIn("lrclib.net", self.calls[0])
+
+    def test_plain_only(self):
+        with self.fake([("/get?", {"syncedLyrics": None, "plainLyrics": "just words"})]):
+            out = self.wait("A", "T", "", 0)
+        self.assertEqual((out["status"], out["synced"], out["plain"]), ("ok", None, "just words"))
+        self.assertNotIn("duration=", self.calls[0])
+        self.assertNotIn("album_name", self.calls[0])
+
+    def test_falls_back_to_search_and_picks_closest_length(self):
+        results = [{"duration": 300, "syncedLyrics": LRC_SAMPLE},
+                   {"duration": 201, "syncedLyrics": None, "plainLyrics": "plain"},
+                   {"duration": 199, "syncedLyrics": LRC_SAMPLE}]
+        with self.fake([("/search", results)]):
+            out = self.wait("A", "T (Remastered 2009)", "", 200)
+        self.assertEqual(out["status"], "ok")
+        self.assertTrue(out["synced"])
+        self.assertTrue(any("/search" in c for c in self.calls))
+
+    def test_nothing_found(self):
+        with self.fake([("/search", [])]):
+            out = self.wait("A", "T", "", 100)
+        self.assertEqual(out["status"], "none")
+
+    def test_instrumental(self):
+        with self.fake([("/get?", {"instrumental": True})]):
+            out = self.wait("A", "T", "", 100)
+        self.assertEqual((out["status"], out.get("instrumental")), ("none", True))
+
+    def test_result_is_cached(self):
+        with self.fake([("/get?", {"plainLyrics": "words"})]):
+            self.wait("A", "T", "", 100)
+            before = len(self.calls)
+            self.lyr.lookup("a", "t", "", 100)          # same track, different case
+        self.assertEqual(len(self.calls), before)
+
+    def test_network_failure_is_reported_and_retried_later(self):
+        with self.fake([("/get?", OSError("down"))]):
+            out = self.wait("A", "T", "", 100)
+        self.assertEqual(out["status"], "error")
+        entry = next(iter(self.lyr.cache.values()))
+        self.assertEqual(entry["ttl"], n.Lyrics.TTL_ERROR)
+
+    def test_no_artist_or_title(self):
+        self.assertEqual(self.lyr.lookup("", "T")["status"], "none")
+
+    def test_cache_is_bounded(self):
+        with mock.patch.object(n.Lyrics, "MAX", 3), self.fake([("/get?", {"plainLyrics": "w"})]):
+            for i in range(6):
+                self.wait("A", "T%d" % i, "", 100)
+        self.assertLessEqual(len(self.lyr.cache), 3)
+
+    def test_settings_save_and_clamp(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            with open(path, "w") as f:
+                json.dump({}, f)
+            with mock.patch.object(n, "CONFIG_FILE", path), mock.patch.object(n, "restart_soon"):
+                n.save_settings({"lyrics_enabled": ["on"], "lyrics_offset": ["0.5"]})
+                with open(path) as f:
+                    saved = json.load(f)
+                self.assertEqual((saved["lyrics_enabled"], saved["lyrics_offset"]), (True, 0.5))
+                n.save_settings({"lyrics_offset": ["99"]})
+                with open(path) as f:
+                    saved = json.load(f)
+                self.assertEqual((saved["lyrics_enabled"], saved["lyrics_offset"]), (False, 10.0))
+                n.save_settings({"lyrics_offset": ["abc"]})
+                with open(path) as f:
+                    self.assertEqual(json.load(f)["lyrics_offset"], 0.0)
+
+    def test_settings_page_has_lyrics_section(self):
+        html = n.settings_page()
+        self.assertIn('name="lyrics_enabled"', html)
+        self.assertIn('name="lyrics_offset"', html)
+
+
 if __name__ == "__main__":
     unittest.main()
