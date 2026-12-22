@@ -10,6 +10,16 @@ Version numbers follow the pattern **major.minor.fix**:
 
 To update, run the installer again. Your settings are kept.
 
+## 1.16.1 (22 December 2026)
+
+### Changed
+
+- When a track has no lyrics (or is instrumental, or the lookup fails), the message shows for 4 seconds and then the cover comes back, along with the HDMI picture if it was on. Lyrics stay switched on and reappear on the next track that has them. Press Yellow to see the message again, and again to switch lyrics off.
+
+### Fixed
+
+- In the webOS app, a page reload with lyrics already switched on could leave the HDMI picture drawn over them.
+
 ## 1.16.0 (22 December 2026)
 
 ### Added

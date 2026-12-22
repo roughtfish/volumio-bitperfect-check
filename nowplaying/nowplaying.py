@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.16.0"
+VERSION = "1.16.1"
 
 # A short fingerprint of this file's own bytes, computed once at startup. Unlike
 # VERSION (which only changes when someone remembers to bump it), this changes on
@@ -3307,7 +3307,7 @@ PAGE = r"""<!DOCTYPE html>
     border-radius: 1.2vw; background: rgba(10, 10, 14, 0.92); border: 1px solid rgba(255, 255, 255, 0.08);
     box-sizing: border-box; cursor: pointer; }
   body.lyrics #lyrics { display: block; }
-  body.lyrics.lyrics-hold #lyrics { display: none; }
+  body.lyrics.lyrics-hold #lyrics, body.lyrics.lyrics-none #lyrics { display: none; }
   #lyricslist { position: absolute; left: 7%; right: 7%; top: 0; transition: transform 0.45s ease-out;
     -webkit-transition: -webkit-transform 0.45s ease-out; }
   #lyricslist .ly { font-size: 1.9vw; line-height: 1.3; margin: 0.9vw 0; color: #fff; opacity: 0.3;
@@ -4143,14 +4143,35 @@ function lyricsMessage(text) {
   LY.lines = null; LY.plain = false;
 }
 
+// The panel can be switched on but standing aside: with no lyrics for a track
+// the cover (and any HDMI picture) comes back until a track that has some
+function lyricsHidden() { return document.body.classList.contains('lyrics-none'); }
+
+function lyricsShow(shown) {
+  var visible = LY.on && shown;
+  if (shown) { document.body.classList.remove('lyrics-none'); } else { document.body.classList.add('lyrics-none'); }
+  if (visible) { document.body.classList.remove('hdmi'); }
+  try { window.parent.postMessage({ type: 'np-lyrics', on: visible }, '*'); } catch (e) {}
+}
+
+// Say why there are no lyrics, then give the cover back
+function lyricsNone(text) {
+  lyricsShow(true);
+  lyricsMessage(text);
+  clearTimeout(LY.timer);
+  LY.timer = setTimeout(function () { lyricsShow(false); }, 4000);
+}
+
 function lyricsKey(s) { return (s.artist || '') + '|' + (s.album || '') + '|' + (s.title || ''); }
 
 function lyricsLoad(s) {
   clearTimeout(LY.timer);
   var key = lyricsKey(s);
   LY.key = key; LY.cur = -1; LY.tries = 0;
-  if (!LY.enabled) { lyricsMessage('Lyrics are switched off. Turn them on in the settings.'); return; }
-  if (!s.title || !s.artist) { lyricsMessage('Nothing playing'); return; }
+  if (!LY.enabled) { lyricsNone('Lyrics are switched off. Turn them on in the settings.'); return; }
+  if (!s.title || !s.artist) { lyricsNone('Nothing playing'); return; }
+  // After a track with none, search behind the cover rather than flashing the panel
+  lyricsShow(!lyricsHidden());
   lyricsMessage('Looking for lyrics\u2026');
   var url = '/api/lyrics?artist=' + encodeURIComponent(s.artist) + '&title=' + encodeURIComponent(s.title)
     + '&album=' + encodeURIComponent(s.album || '') + '&duration=' + encodeURIComponent(s.duration || 0);
@@ -4162,6 +4183,7 @@ function lyricsLoad(s) {
         if (d.status === 'loading' && LY.tries++ < 20) { LY.timer = setTimeout(ask, 1500); return; }
         var list = document.getElementById('lyricslist');
         if (d.status === 'ok' && d.synced && d.synced.length) {
+          lyricsShow(true);
           list.innerHTML = '';
           for (var i = 0; i < d.synced.length; i++) {
             var line = document.createElement('div');
@@ -4172,6 +4194,7 @@ function lyricsLoad(s) {
           LY.lines = d.synced; LY.plain = false; LY.cur = -2;
           lyricsTick();
         } else if (d.status === 'ok' && d.plain) {
+          lyricsShow(true);
           list.innerHTML = '';
           var p = document.createElement('div');
           p.className = 'lyplain';
@@ -4180,11 +4203,11 @@ function lyricsLoad(s) {
           LY.lines = null; LY.plain = true;
           lyricsTick();
         } else {
-          lyricsMessage(d.instrumental ? 'Instrumental' : d.status === 'error' ? "Couldn't reach the lyrics service"
+          lyricsNone(d.instrumental ? 'Instrumental' : d.status === 'error' ? "Couldn't reach the lyrics service"
             : d.status === 'loading' ? 'Lyrics are taking too long' : d.status === 'off' ? 'Lyrics are switched off. Turn them on in the settings.' : 'No lyrics for this track');
         }
       })
-      .catch(function () { if (LY.key === key) { lyricsMessage("Couldn't load the lyrics"); } });
+      .catch(function () { if (LY.key === key && LY.on) { lyricsNone("Couldn't load the lyrics"); } });
   })();
 }
 
@@ -4216,10 +4239,19 @@ setInterval(lyricsTick, 250);
 function setLyrics(on) {
   LY.on = on;
   try { localStorage.setItem('np.lyrics', on ? '1' : '0'); } catch (e) {}
-  if (on) { document.body.classList.add('lyrics'); document.body.classList.remove('hdmi'); }
-  else { document.body.classList.remove('lyrics'); clearTimeout(LY.timer); }
-  try { window.parent.postMessage({ type: 'np-lyrics', on: on }, '*'); } catch (e) {}
+  clearTimeout(LY.timer);
+  if (on) { document.body.classList.add('lyrics'); }
+  else { document.body.classList.remove('lyrics'); }
+  lyricsShow(true);
   if (on) { if (lastS) { lyricsLoad(lastS); } else { lyricsMessage('Looking for lyrics\u2026'); } }
+}
+
+// Yellow, L or a click. While standing aside, the first press says why again
+function toggleLyrics() {
+  if (LY.on && lyricsHidden()) {
+    lyricsShow(true);
+    if (lastS) { lyricsLoad(lastS); }
+  } else { setLyrics(!LY.on); }
 }
 
 function lyricsStatus(s) {
@@ -4233,9 +4265,9 @@ function lyricsStatus(s) {
 
 document.addEventListener('keydown', function (e) {
   if (e.ctrlKey || e.altKey || e.metaKey) { return; }
-  if (e.keyCode === 405 || e.keyCode === 76) { setLyrics(!LY.on); }
+  if (e.keyCode === 405 || e.keyCode === 76) { toggleLyrics(); }
 });
-document.getElementById('art').addEventListener('click', function () { setLyrics(!LY.on); });
+document.getElementById('art').addEventListener('click', toggleLyrics);
 
 // ---------- HDMI input in place of the cover ----------
 // Only inside the Now Playing webOS app, which shows the page in a frame.
@@ -4260,9 +4292,9 @@ document.getElementById('art').addEventListener('click', function () { setLyrics
   window.addEventListener('message', function (e) {
     var d = e.data || {};
     if (d.type === 'np-toggle-lyrics') {
-      setLyrics(!LY.on);
+      toggleLyrics();
     } else if (d.type === 'np-hdmi') {
-      if (d.on && !LY.on) { document.body.classList.add('hdmi'); } else { document.body.classList.remove('hdmi'); }
+      if (d.on && (!LY.on || lyricsHidden())) { document.body.classList.add('hdmi'); } else { document.body.classList.remove('hdmi'); }
     } else if (d.type === 'np-hello') {
       sendArt(true);
     }
