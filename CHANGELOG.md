@@ -10,6 +10,13 @@ Version numbers follow the pattern **major.minor.fix**:
 
 To update, run the installer again. Your settings are kept.
 
+## 1.16.3 (23 December 2026)
+
+### Fixed
+
+- Less to redraw when the track changes, to stop the spinning record stuttering: its shadow now sits still behind it, and the disc and label have their own layers.
+- A momentary stop between tracks no longer pauses the record (or CD or cassette reels). As a result they keep turning for about 2 seconds after you pause.
+
 ## 1.16.2 (22 December 2026)
 
 ### Fixed

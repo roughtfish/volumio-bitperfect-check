@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.16.2"
+VERSION = "1.16.3"
 
 # A short fingerprint of this file's own bytes, computed once at startup. Unlike
 # VERSION (which only changes when someone remembers to bump it), this changes on
@@ -3174,7 +3174,7 @@ PAGE = r"""<!DOCTYPE html>
       radial-gradient(circle, rgba(0,0,0,0) 34%, rgba(255,255,255,0.05) 34.5%, rgba(0,0,0,0) 35.5%),
       repeating-radial-gradient(circle, #111 0, #111 0.35%, #1c1c1c 0.55%, #111 0.8%),
       #111;
-    box-shadow: 0 2vw 5vw rgba(0,0,0,0.7), 0 0 6vw -1vw var(--accent);
+    will-change: transform;
     -webkit-animation: spin 1.8s linear infinite; animation: spin 1.8s linear infinite;
     -webkit-animation-play-state: paused; animation-play-state: paused; }
   #record::after { content: ""; position: absolute; top: 0; left: 0; right: 0; bottom: 0; border-radius: 50%;
@@ -3182,11 +3182,16 @@ PAGE = r"""<!DOCTYPE html>
       rgba(255,255,255,0) 70deg, rgba(255,255,255,0) 180deg, rgba(255,255,255,0.06) 210deg,
       rgba(255,255,255,0) 250deg); }
   #record .label { position: absolute; top: 32%; left: 32%; width: 36%; height: 36%; border-radius: 50%;
-    background: #333 center / cover no-repeat; box-shadow: 0 0 0 0.3vw rgba(0,0,0,0.5); }
+    background: #333 center / cover no-repeat; box-shadow: 0 0 0 0.3vw rgba(0,0,0,0.5);
+    -webkit-transform: translateZ(0); transform: translateZ(0); }   /* its own layer */
   #record .hole { position: absolute; top: 48.8%; left: 48.8%; width: 2.4%; height: 2.4%; border-radius: 50%;
     background: #0b0b0d; z-index: 2; }
   #art.vinyl { background: transparent !important; box-shadow: none; border-radius: 50%; }
   #art.vinyl #record { display: block; }
+  /* The record's shadow stays still behind it, so the spinning part never needs
+     redrawing when the accent colour changes with the track */
+  #art.vinyl::before { content: ""; position: absolute; top: 2%; left: 2%; width: 96%; height: 96%;
+    border-radius: 50%; box-shadow: 0 2vw 5vw rgba(0,0,0,0.7), 0 0 6vw -1vw var(--accent); }
   #art.vinyl.playing #record { -webkit-animation-play-state: running; animation-play-state: running; }
   @-webkit-keyframes spin { from { -webkit-transform: rotate(0deg); } to { -webkit-transform: rotate(360deg); } }
   @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
@@ -3391,10 +3396,22 @@ var toastTimer = null;
 // ---------- Cover styles ----------
 var coverDrawn = '';        // which cover, style and size the canvas currently shows
 var spinning = { vinyl: 1, cd: 1, cassette: 1 };
+var SPIN_STOP_AFTER = 2000;  // Volumio can report a momentary stop between tracks
+var spinStop = null;
 function setCoverStyle(style, url, blocks, playing, gap) {
   var art = document.getElementById('art');
   var cls = style === 'normal' ? '' : style;
-  if (spinning[style] && playing) { cls += ' playing'; }
+  if (spinning[style] && playing) {
+    clearTimeout(spinStop); spinStop = null;
+    cls += ' playing';
+  } else if (spinning[style] && art.classList.contains('playing')) {
+    cls += ' playing';                        // keep turning for now
+    if (!spinStop) {
+      spinStop = setTimeout(function () { spinStop = null; art.classList.remove('playing'); }, SPIN_STOP_AFTER);
+    }
+  } else {
+    clearTimeout(spinStop); spinStop = null;
+  }
   if (art.className !== cls) { art.className = cls; }
   if (style === 'bw') { ensureGrain(); }
   if ((style === 'pixel' || style === 'duotone' || style === 'halftone') && url) {
