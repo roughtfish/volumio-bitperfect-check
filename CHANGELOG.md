@@ -10,6 +10,18 @@ Version numbers follow the pattern **major.minor.fix**:
 
 To update, run the installer again. Your settings are kept.
 
+## 1.16.4 (24 December 2026)
+
+### Fixed
+
+- Accented names now match ("Beyoncé" and "Beyonce"), and names in other alphabets are no longer ignored. Discogs tracklists are fetched again after this update.
+- A failed Discogs price lookup is retried after a few minutes, instead of showing "No vinyl pressing found" or "No copies for sale".
+- A failed band logo download is retried, instead of saving the artist as having no logo. If you have a band missing its logo, tick "Clear cached logos" once.
+- The TV page no longer waits while the server is connecting to the TV.
+- A record is no longer queued again while its price is being fetched.
+- "On This Day" tries again if your history could not be read.
+- `check-volumio.bat` names Koito, not Last.fm, when your history comes from Koito.
+
 ## 1.16.3 (23 December 2026)
 
 ### Fixed

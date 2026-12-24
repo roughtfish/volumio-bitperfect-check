@@ -22,12 +22,13 @@ import ssl
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.16.3"
+VERSION = "1.16.4"
 
 # A short fingerprint of this file's own bytes, computed once at startup. Unlike
 # VERSION (which only changes when someone remembers to bump it), this changes on
@@ -165,6 +166,7 @@ if LASTFM_USER.startswith("your-"):
     LASTFM_USER = ""
 LASTFM_REFRESH_MINUTES = 5   # re-check play counts this often for the current track
 PRICE_REFRESH_HOURS = 24
+PRICE_RETRY = 5 * 60         # seconds before retrying a failed price lookup
 COLLECTION_REFRESH_HOURS = 6
 
 
@@ -467,9 +469,30 @@ def norm(text):
     s = re.sub(r"\s*[\(\[][^\)\]]*" + REMASTER_WORDS + r"[^\)\]]*[\)\]]", "", s)
     s = re.sub(r"\s+-\s+[^-]*" + REMASTER_WORDS + r".*$", "", s)
     s = s.replace("&", " and ")
-    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    s = _plain_letters(s)
     s = re.sub(r"^the ", "", s)
     return s
+
+
+# Letters that don't split into a plain letter plus an accent
+LETTER_SWAPS = {"\u00f8": "o", "\u00e6": "ae", "\u0153": "oe", "\u00df": "ss", "\u0142": "l", "\u0111": "d"}
+
+
+def _plain_letters(s):
+    """Drop accents from Latin letters ("Beyonc\u00e9" -> "beyonce") and turn
+    punctuation into spaces. Letters and marks in other alphabets are kept."""
+    out = []
+    latin = False
+    for c in unicodedata.normalize("NFKD", s):
+        kind = unicodedata.category(c)[0]
+        if kind == "M":
+            if not latin:
+                out.append(c)
+            continue
+        c = LETTER_SWAPS.get(c, c)
+        latin = "a" <= c[0] <= "z"
+        out.append(c if kind in "LN" else " ")
+    return " ".join(unicodedata.normalize("NFC", "".join(out)).split())
 
 
 def clean_artist(name):
@@ -522,11 +545,12 @@ class Discogs:
         self.price_file = os.path.join(HERE, "discogs_prices.json")
         self.buy = {}                       # "artist|album" -> cost-to-buy info
         self.buy_queue = []
+        self.busy = None                    # the price lookup now running
         self.error = ""                     # last error, shown at /api/discogs
         self.coll_failed_at = 0
         self.last_sync = ""
         self.coll_file = os.path.join(HERE, "discogs_collection.json")
-        self.tl_file = os.path.join(HERE, "discogs_tracklists.json")
+        self.tl_file = os.path.join(HERE, "discogs_tracklists_v2.json")
         self._load_cache()
         if user:
             threading.Thread(target=self._collection_loop, daemon=True).start()
@@ -633,13 +657,18 @@ class Discogs:
                     rid = self.queue.pop(0)
                 elif self.price_queue:
                     price_rid = self.price_queue.pop(0)
+                    self.busy = ("price", price_rid)
                 elif self.buy_queue:
                     buy_item = self.buy_queue.pop(0)
-            if price_rid is not None:
-                self._fetch_prices(price_rid, delay)
-                continue
-            if buy_item is not None:
-                self._fetch_buy(buy_item, delay)
+                    self.busy = ("buy", buy_item[0])
+            if price_rid is not None or buy_item is not None:
+                try:
+                    if price_rid is not None:
+                        self._fetch_prices(price_rid, delay)
+                    else:
+                        self._fetch_buy(buy_item, delay)
+                finally:
+                    self.busy = None
                 continue
             if rid is None or rid in self.tracklists:
                 time.sleep(1)
@@ -657,6 +686,20 @@ class Discogs:
                 print("Discogs error: %s" % self.error, flush=True)
             time.sleep(delay)
 
+    @staticmethod
+    def _retry_later(old):
+        """What to keep after a failed price lookup: the last good answer if
+        there is one, marked so that it is tried again in a few minutes."""
+        info = dict(old) if old else {"failed": True}
+        info["t"] = time.time() - PRICE_REFRESH_HOURS * 3600 + PRICE_RETRY
+        return info
+
+    def _save_prices(self, rid, info):
+        with self.lock:
+            self.prices[rid] = info
+            snapshot = {k: v for k, v in self.prices.items() if not v.get("failed")}
+        self._save(self.price_file, snapshot)
+
     def _fetch_prices(self, rid, delay):
         info = {"t": time.time(), "lowest": "", "for_sale": None, "vgplus": ""}
         try:
@@ -665,6 +708,10 @@ class Discogs:
             info["for_sale"] = data.get("num_for_sale")
         except Exception as e:
             self.error = "Prices %s: %s" % (rid, e)
+            with self.lock:
+                self.prices[rid] = self._retry_later(self.prices.get(rid))
+            time.sleep(delay)
+            return
         time.sleep(delay)
         if self.token:
             try:
@@ -673,10 +720,7 @@ class Discogs:
             except Exception:
                 pass                        # needs seller settings on Discogs
             time.sleep(delay)
-        with self.lock:
-            self.prices[rid] = info
-            snapshot = dict(self.prices)
-        self._save(self.price_file, snapshot)
+        self._save_prices(rid, info)
 
     def _fetch_buy(self, item, delay):
         """Find vinyl pressings of an album you don't own and their lowest price."""
@@ -708,6 +752,8 @@ class Discogs:
                 info["buy_url"] = "https://www.discogs.com/sell/release/%d?sort=price%%2Casc" % best_id
         except Exception as e:
             self.error = "Cost to buy: %s" % e
+            with self.lock:
+                info = self._retry_later(self.buy.get(key))
         with self.lock:
             self.buy[key] = info
 
@@ -722,10 +768,12 @@ class Discogs:
         key = norm(artist) + "|" + norm(clean_title(album))
         info = self.buy.get(key)
         stale = not info or time.time() - info.get("t", 0) > PRICE_REFRESH_HOURS * 3600
-        if stale and not any(q[0] == key for q in self.buy_queue):
+        if stale and self.busy != ("buy", key) and not any(q[0] == key for q in self.buy_queue):
             self.buy_queue.append((key, artist, album))
         if not info:
             return "Checking prices..."
+        if info.get("failed"):
+            return "Couldn't check prices just now"
         if not info["found"]:
             return "No vinyl pressing found on Discogs"
         if info["lowest"]:
@@ -736,10 +784,12 @@ class Discogs:
         """Return a price line for a release, queueing a refresh if needed."""
         info = self.prices.get(rid)
         stale = not info or time.time() - info.get("t", 0) > PRICE_REFRESH_HOURS * 3600
-        if stale and rid not in self.price_queue:
+        if stale and self.busy != ("price", rid) and rid not in self.price_queue:
             self.price_queue.append(rid)
         if not info:
             return "Checking prices..."
+        if info.get("failed"):
+            return "Couldn't check prices just now"
         parts = []
         if info.get("vgplus"):
             parts.append("VG+ value %s" % info["vgplus"])
@@ -1439,7 +1489,8 @@ def arp_lookup(ip):
 
 class LGTV:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()           # ip and last_seen
+        self.conn_lock = threading.Lock()      # the control connection
         self._ws = None
         self._ws_url = None
         self._was_playing = False
@@ -1517,18 +1568,18 @@ class LGTV:
     def _get_ws(self):
         """Reuse the open control connection if we have one, else open a new one.
 
-        Holds the lock for the whole check-and-connect so two threads (the
+        Holds conn_lock for the whole check-and-connect so two threads (the
         keep-alive loop and a settings-page request, say) can't both see "no
         connection" and race to open one at once - the TV only accepts one
         connection attempt at a time and slams the loser shut mid-handshake.
         """
-        with self.lock:
+        with self.conn_lock:
             if self._ws is None:
                 self._ws, self._ws_url = self._connect()
             return self._ws
 
     def _drop_ws(self):
-        with self.lock:
+        with self.conn_lock:
             ws, self._ws = self._ws, None
         if ws:
             ws.close()
@@ -1909,12 +1960,16 @@ def get_art(idle=False):
 # Most artists don't have one, so a miss is cached too - otherwise every poll
 # for an artist with no logo would retry both lookups forever.
 
+LOGO_RETRY = 5 * 60          # seconds before retrying a failed logo lookup
+
+
 class BandLogos:
     def __init__(self, api_key):
         self.api_key = api_key
         self.lock = threading.Lock()
         self.cache = {}              # artist (lowercased) -> {"url", "mbid", "bytes", "type"}
         self.pending = set()
+        self.retry_after = {}        # artist -> when a failed lookup may run again
         self.error = ""
         self.last_wikidata = {}
         self.cache_file = os.path.join(HERE, "band_logos.json")
@@ -1950,7 +2005,7 @@ class BandLogos:
             return None
         with self.lock:
             entry = self.cache.get(key)
-            if entry is None and key not in self.pending:
+            if entry is None and key not in self.pending and time.time() >= self.retry_after.get(key, 0):
                 self.pending.add(key)
                 threading.Thread(target=self._fetch, args=(artist, key), daemon=True).start()
         if entry and entry.get("url"):
@@ -1988,11 +2043,20 @@ class BandLogos:
             for cand in candidates:
                 try:
                     cand_data, cand_type = self._download(cand)
+                except urllib.error.HTTPError as e:
+                    if e.code == 429 or e.code >= 500:
+                        transient = True
+                    continue
                 except Exception:
+                    transient = True
                     continue
                 if self._looks_valid(cand_data):
                     url, data, ctype = cand, cand_data, cand_type
                     break
+            if url:
+                transient = False
+            elif self.last_wikidata.get("failed"):
+                transient = True
             if candidates and not url:
                 self.error = "%s: %d logo image(s) found, all looked broken" % (artist, len(candidates))
             else:
@@ -2010,6 +2074,8 @@ class BandLogos:
                 self.cache[key] = {"url": url, "mbid": mbid or "", "bytes": data, "type": ctype}
             self._save_cache()
         with self.lock:
+            if transient:
+                self.retry_after[key] = time.time() + LOGO_RETRY
             self.pending.discard(key)
 
     def _resolve_artist(self, artist):
@@ -2087,6 +2153,7 @@ class BandLogos:
             return "https://commons.wikimedia.org/wiki/Special:FilePath/" + urllib.parse.quote(filename)
         except Exception as e:
             info["error"] = str(e)
+            info["failed"] = True
             return None
         finally:
             self.last_wikidata = info
@@ -2435,7 +2502,8 @@ IDLE_LOCK = threading.Lock()
 IDLE = {"last_play": time.time(), "rid": None, "since": 0, "recent": [], "plays": {}, "kind": "vinyl"}
 
 ON_THIS_DAY_YEARS = 20
-ON_THIS_DAY = {"date": "", "entry": None, "fetching": False}
+ON_THIS_DAY = {"date": "", "entry": None, "fetching": False, "retry_at": 0}
+ON_THIS_DAY_RETRY = 10 * 60
 
 
 def _year_day_range(years_back):
@@ -2453,8 +2521,10 @@ def _year_day_range(years_back):
 def _fetch_on_this_day():
     """Look back up to ON_THIS_DAY_YEARS years for something scrobbled on this date."""
     ON_THIS_DAY["fetching"] = True
+    today = time.strftime("%Y-%m-%d")
+    candidates = []
+    failed = False
     try:
-        candidates = []
         for years_back in range(1, ON_THIS_DAY_YEARS + 1):
             rng = _year_day_range(years_back)
             if not rng:
@@ -2465,6 +2535,7 @@ def _fetch_on_this_day():
                     rows = KOITO.day_tracks(start, end)
                 except Exception as e:
                     KOITO.error = "on this day: %s" % e
+                    failed = True
                     continue
                 for artist, album, title in rows:
                     candidates.append({"artist": artist, "album": album, "title": title,
@@ -2474,6 +2545,7 @@ def _fetch_on_this_day():
                 data = LASTFM._call("user.getRecentTracks",
                                      **{"from": int(start), "to": int(end), "limit": 50})
             except Exception:
+                failed = True
                 continue
             tracks = (data.get("recenttracks") or {}).get("track") or []
             if isinstance(tracks, dict):
@@ -2489,16 +2561,20 @@ def _fetch_on_this_day():
                                        "years_ago": years_back, "year": year})
         ON_THIS_DAY["entry"] = random.choice(candidates) if candidates else None
     except Exception:
-        pass
+        failed = True
     finally:
-        ON_THIS_DAY["date"] = time.strftime("%Y-%m-%d")
+        if failed and not candidates:
+            ON_THIS_DAY["retry_at"] = time.time() + ON_THIS_DAY_RETRY
+        else:
+            ON_THIS_DAY["date"] = today
         ON_THIS_DAY["fetching"] = False
 
 
 def on_this_day_info():
     """Cached per calendar day; kicks off a background fetch once a day."""
     today = time.strftime("%Y-%m-%d")
-    if ON_THIS_DAY["date"] != today and not ON_THIS_DAY["fetching"] and LASTFM.ready:
+    if ON_THIS_DAY["date"] != today and not ON_THIS_DAY["fetching"] \
+            and time.time() >= ON_THIS_DAY["retry_at"] and LASTFM.ready:
         threading.Thread(target=_fetch_on_this_day, daemon=True).start()
     entry = ON_THIS_DAY["entry"]
     if not entry or ON_THIS_DAY["date"] != today:

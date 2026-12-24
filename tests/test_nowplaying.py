@@ -667,6 +667,72 @@ class SharedVolumioState(unittest.TestCase):
                 v.get()
 
 
+class FailedLookups(unittest.TestCase):
+    """A network failure must not be remembered as an answer."""
+
+    @staticmethod
+    def _down(*a, **k):
+        raise OSError("network down")
+
+    def discogs(self):
+        d = n.Discogs("", "")
+        d.prices, d.buy = {}, {}
+        d._get = self._down
+        d._save = lambda *a: None
+        return d
+
+    def test_names_keep_their_letters(self):
+        self.assertEqual(n.norm("Beyonc\u00e9"), n.norm("Beyonce"))
+        self.assertEqual(n.norm("M\u00f8"), "mo")
+        self.assertTrue(n.norm("\u5742\u672c\u9f8d\u4e00"))
+        self.assertNotEqual(n.norm("\u304b"), n.norm("\u304c"))
+
+    def test_price_failures(self):
+        d = self.discogs()
+        with mock.patch.object(n.time, "sleep"):
+            d._fetch_prices(1, 0)
+            d._fetch_buy(("a|b", "A", "B"), 0)
+        self.assertEqual(d._price_text(1), "Couldn't check prices just now")
+        self.assertEqual(d._buy_text("A", "B"), "Couldn't check prices just now")
+        d.prices[2] = {"t": 0, "lowest": "x", "for_sale": 3, "vgplus": ""}
+        with mock.patch.object(n.time, "sleep"):
+            d._fetch_prices(2, 0)
+        self.assertEqual(d.prices[2]["for_sale"], 3)
+
+    def test_not_queued_while_running(self):
+        d = self.discogs()
+        d.busy = ("price", 7)
+        d._price_text(7)
+        self.assertEqual(d.price_queue, [])
+
+    def test_logo_download_failure_is_not_cached(self):
+        b = n.BandLogos("key")
+        b.cache = {}
+        b._save_cache = lambda: None
+        b._resolve_artist = lambda a: ("id", a)
+        b._find_wikidata_logo = lambda a: None
+        b._find_logo_urls = lambda m: ["http://example.invalid/logo.png"]
+        b._download = self._down
+        b._fetch("Band", "band")
+        self.assertNotIn("band", b.cache)
+        self.assertIn("band", b.retry_after)
+
+    def test_page_poll_does_not_wait_for_tv_connection(self):
+        with n.TV.conn_lock:
+            worker = threading.Thread(target=n.TV.seen, args=("10.0.0.9", "Web0S"), daemon=True)
+            worker.start()
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
+
+    def test_on_this_day_retries(self):
+        with mock.patch.dict(n.ON_THIS_DAY, {"date": "", "entry": None, "retry_at": 0}), \
+                mock.patch.object(n, "DATA_SOURCE", "koito"), \
+                mock.patch.object(n.KOITO, "day_tracks", self._down):
+            n._fetch_on_this_day()
+            self.assertEqual(n.ON_THIS_DAY["date"], "")
+            self.assertGreater(n.ON_THIS_DAY["retry_at"], 0)
+
+
 class LiveUpdates(unittest.TestCase):
     def test_packets_from_both_protocol_versions(self):
         self.assertEqual(n.parse_eio('0{"sid":"a","pingInterval":25000}')[0], "open")
@@ -885,6 +951,7 @@ class TvScreen(unittest.TestCase):
     def setUp(self):
         self.tv = n.LGTV.__new__(n.LGTV)
         self.tv.lock = n.threading.Lock()
+        self.tv.conn_lock = n.threading.Lock()
         self.tv.ip, self.tv.key, self.tv.status, self.tv.error, self.tv.last_ok = "10.0.0.9", "K", "", "", ""
         self.tv.last_play, self.tv.screen_off, self.tv.screen_off_at = 0, False, 0
         self.tv.screen_status, self.tv.screen_error, self.tv.screen_uri = "On", "", 0
@@ -962,7 +1029,7 @@ class TvScreenCommands(unittest.TestCase):
 
     def test_falls_back_to_the_notification_route_and_remembers_it(self):
         tv = n.LGTV.__new__(n.LGTV)
-        tv.lock, tv._ws, tv._ws_url = n.threading.Lock(), None, None
+        tv.lock, tv.conn_lock, tv._ws, tv._ws_url = n.threading.Lock(), n.threading.Lock(), None, None
         tv.screen_uri, tv.screen_method = 0, ""
         sock = self.FakeSocket()
         tv._connect = lambda: (sock, "ws://tv")
@@ -976,7 +1043,7 @@ class TvScreenCommands(unittest.TestCase):
 
     def test_all_routes_refused_gives_a_clear_error(self):
         tv = n.LGTV.__new__(n.LGTV)
-        tv.lock, tv._ws, tv._ws_url = n.threading.Lock(), None, None
+        tv.lock, tv.conn_lock, tv._ws, tv._ws_url = n.threading.Lock(), n.threading.Lock(), None, None
         tv.screen_uri, tv.screen_method = 0, ""
         sock = self.FakeSocket()
         sock_send = sock.send

@@ -291,6 +291,7 @@ while ($true) {
         if ($s.lastfm -and $s.lastfm.text) {
             $info += ''
             $lab = 'Last.fm'
+            if ($s.history_source) { $lab = $s.history_source }
             if ($s.lastfm.loved) { $lab += ' ' + [char]0x2665 }
             $info += (Rgb 255 138 128) + $lab + $reset
             Add-Line ([ref]$info) '' $s.lastfm.text
